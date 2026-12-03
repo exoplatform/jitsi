@@ -48,6 +48,12 @@
       <type>jar</type>
       <scope>provided</scope>
     </dependency>
+    <!-- Web Conferencing service fields reference ECMS classes: needed to mock it in tests -->
+    <dependency>
+      <groupId>org.exoplatform.ecms</groupId>
+      <artifactId>ecms-social-integration</artifactId>
+      <scope>test</scope>
+    </dependency>
     <!-- Portal & Social -->
     <dependency>
       <groupId>io.meeds.social</groupId>
