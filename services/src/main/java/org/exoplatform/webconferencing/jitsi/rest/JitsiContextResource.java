@@ -226,7 +226,7 @@ public class JitsiContextResource implements ResourceContainer {
       String userId = state.getIdentity().getUserId();
       try {
         UserInfo userInfo = webconferencing.getUserInfo(userId);
-        String authToken = String.valueOf(request.getServletContext().getAttribute("token"));
+        String authToken = String.valueOf(request.getAttribute("token"));
         return Response.ok().entity(new UserInfoResponse(userInfo, authToken)).build();
       } catch (IdentityStateException e) {
         LOG.warn("Cannot find identity with id: {}", userId);
