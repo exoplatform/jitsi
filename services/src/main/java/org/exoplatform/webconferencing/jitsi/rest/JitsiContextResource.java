@@ -72,6 +72,9 @@ public class JitsiContextResource implements ResourceContainer {
   /** The scope of a token a caller with no signed-in user got with an invitation. */
   private static final String          GUEST_SCOPE       = "guest";
 
+  /** The claim that holds the id of the guest a guest token was issued for. */
+  private static final String          GUEST_ID_CLAIM    = "gid";
+
   /** The prefix of the id the call page gives a guest. */
   private static final String          GUEST_ID_PREFIX   = "guest-";
 
@@ -117,7 +120,7 @@ public class JitsiContextResource implements ResourceContainer {
   @Operation(
       summary = "Read the call context",
       method = "GET",
-      description = "Use this method to read the call context of the signed-in user, or, when no user is signed in, of a guest whose service token was issued for an invitation. The response is private and not cached.")
+      description = "Use this method to read the call context of the signed-in user, or, when no user is signed in, of the guest the service token of the request was issued for. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Context object returned."),
       @ApiResponse(responseCode = "403", description = "The context is not available to the current request. Error code: " + ErrorInfo.CODE_ACCESS_ERROR)})
   public Response context(@Context HttpServletRequest request, @PathParam("userId") String userId) {
@@ -282,11 +285,13 @@ public class JitsiContextResource implements ResourceContainer {
   /**
    * Returns the internal auth token: as is to a signed-in user, and to a
    * request with no signed-in user only when it presents the invitation of a
-   * call, as a token that opens a guest's call context and the settings only.
+   * call and the id of a guest no call holds yet, as a token that opens the
+   * call context of that guest and the settings only.
    *
    * @param request the request
    * @param callId the id of the call the caller is invited to
    * @param inviteId the id of the invitation to that call
+   * @param guestId the id the caller takes as a guest
    * @return the response
    */
   @GET
@@ -295,26 +300,27 @@ public class JitsiContextResource implements ResourceContainer {
   @Operation(
       summary = "Read the internal auth token",
       method = "GET",
-      description = "Use this method to read a service token valid 10 minutes. A request with no signed-in user gets it only for a call and an invitation it holds. The response is private and not cached.")
+      description = "Use this method to read a service token valid 10 minutes. A request with no signed-in user gets it only for a call and an invitation it holds, and for a guest id no call holds yet. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Token object returned."),
       @ApiResponse(responseCode = "403", description = "A token is not available to the current request. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
-      @ApiResponse(responseCode = "500", description = "The invitation could not be checked. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
+      @ApiResponse(responseCode = "500", description = "The invitation or the guest id could not be checked. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
   public Response token(@Context HttpServletRequest request,
                         @QueryParam("callId") String callId,
-                        @QueryParam("inviteId") String inviteId) {
+                        @QueryParam("inviteId") String inviteId,
+                        @QueryParam("guestId") String guestId) {
     boolean guest = currentUserId() == null;
     if (guest) {
-      if (isBlank(callId) || isBlank(inviteId)) {
+      if (isBlank(callId) || isBlank(inviteId) || isBlank(guestId)) {
         return accessDenied();
       }
       try {
-        if (!webconferencing.checkInvite(callId, inviteId, IdentityConstants.ANONIM)) {
+        if (!webconferencing.checkInvite(callId, inviteId, IdentityConstants.ANONIM) || !isUnusedGuestId(guestId)) {
           return accessDenied();
         }
       } catch (Exception e) {
-        LOG.warn("Cannot check the invitation to call {}", callId, e);
+        LOG.warn("Cannot check the invitation to call {} or the guest id {}", callId, guestId, e);
         return Response.serverError()
-                       .entity(ErrorInfo.serverError("Error checking the invitation"))
+                       .entity(ErrorInfo.serverError("Error checking the invitation and the guest id"))
                        .type(MediaType.APPLICATION_JSON)
                        .cacheControl(noStore())
                        .build();
@@ -325,7 +331,7 @@ public class JitsiContextResource implements ResourceContainer {
                            .claim("action", INTERNAL_AUTH.toString().toLowerCase())
                            .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)));
     if (guest) {
-      token.claim(SCOPE_CLAIM, GUEST_SCOPE);
+      token.claim(SCOPE_CLAIM, GUEST_SCOPE).claim(GUEST_ID_CLAIM, guestId);
     }
     String jwt = token.signWith(Keys.hmacShaKeyFor(provider.getInternalAuthSecret().getBytes())).compact();
     return Response.ok().entity("{\"token\": \" " + jwt + "\"}").cacheControl(noStore()).build();
@@ -353,9 +359,9 @@ public class JitsiContextResource implements ResourceContainer {
   /**
    * Whether the context of the given id may be returned to the current
    * request: a signed-in user gets their own context only, and a request
-   * without a signed-in user gets a guest's context only, never a platform
-   * user's, and only with the service token issued for an invitation. The
-   * endpoint never passes a null or an empty id.
+   * without a signed-in user gets the context of the guest its service token
+   * was issued for, as long as no call holds that guest yet, never a platform
+   * user's or another guest's. The endpoint never passes a null or an empty id.
    *
    * @param request the request
    * @param userId the id the context is asked for
@@ -366,15 +372,31 @@ public class JitsiContextResource implements ResourceContainer {
     if (currentUserId != null) {
       return currentUserId.equals(userId);
     }
-    if (guestClaims(request) == null || !userId.startsWith(GUEST_ID_PREFIX)) {
+    Claims claims = guestClaims(request);
+    if (claims == null || !userId.equals(claims.get(GUEST_ID_CLAIM, String.class))) {
       return false;
     }
     try {
-      return organization.getUserHandler().findUserByName(userId, UserStatus.ANY) == null;
+      return isUnusedGuestId(userId);
     } catch (Exception e) {
-      LOG.warn("Cannot check whether {} is a platform user", userId, e);
+      LOG.warn("Cannot check whether {} is a platform user or is on a call", userId, e);
       return false;
     }
+  }
+
+  /**
+   * Whether an id may be taken by a guest: it starts with the prefix of a
+   * guest id, no platform user holds it and no call holds it as a participant
+   * yet, a guest being added to a call once it has its context.
+   *
+   * @param guestId the id
+   * @return true when the id is one a guest may take
+   * @throws Exception when the users or the calls cannot be read
+   */
+  private boolean isUnusedGuestId(String guestId) throws Exception {
+    return guestId.startsWith(GUEST_ID_PREFIX)
+        && organization.getUserHandler().findUserByName(guestId, UserStatus.ANY) == null
+        && webconferencing.getUserCalls(guestId).length == 0;
   }
 
   /**
