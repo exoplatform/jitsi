@@ -260,8 +260,8 @@ public class WebconferencingSessionFilter extends AbstractFilter implements Filt
       if (claims != null && claims.containsKey("action")) {
         String action = String.valueOf(claims.get("action"));
         if (INTERNAL_AUTH.equals(action) || EXTERNAL_AUTH.equals(action)) {
-          request.getServletContext().setAttribute("auth_type", action);
-          request.getServletContext().setAttribute("token", token);
+          request.setAttribute("auth_type", action);
+          request.setAttribute("token", token);
           return true;
         }
       }
