@@ -50,6 +50,7 @@ import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 
@@ -60,13 +61,22 @@ import io.jsonwebtoken.security.Keys;
 public class JitsiContextResource implements ResourceContainer {
 
   /** The Constant INTERNAL_AUTH. */
-  private static final String          INTERNAL_AUTH   = "internal_auth";
+  private static final String          INTERNAL_AUTH     = "internal_auth";
+
+  /** The header the service token travels in. */
+  private static final String          AUTH_TOKEN_HEADER = "X-Exoplatform-Auth";
+
+  /** The claim that tells what a service token is for. */
+  private static final String          SCOPE_CLAIM       = "scope";
+
+  /** The scope of a token a caller with no signed-in user got with an invitation. */
+  private static final String          GUEST_SCOPE       = "guest";
 
   /** The prefix of the id the call page gives a guest. */
-  private static final String          GUEST_ID_PREFIX = "guest-";
+  private static final String          GUEST_ID_PREFIX   = "guest-";
 
   /** The Constant LOG. */
-  private static final Log             LOG             = ExoLogger.getLogger(JitsiContextResource.class);
+  private static final Log             LOG               = ExoLogger.getLogger(JitsiContextResource.class);
 
   /** The Constant webconferencing. */
   private final WebConferencingService webconferencing;
@@ -107,16 +117,12 @@ public class JitsiContextResource implements ResourceContainer {
   @Operation(
       summary = "Read the call context",
       method = "GET",
-      description = "Use this method to read the call context of the signed-in user, or of a guest when no user is signed in. The response is private and not cached.")
+      description = "Use this method to read the call context of the signed-in user, or, when no user is signed in, of a guest whose service token was issued for an invitation. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Context object returned."),
       @ApiResponse(responseCode = "403", description = "The context is not available to the current request. Error code: " + ErrorInfo.CODE_ACCESS_ERROR)})
   public Response context(@Context HttpServletRequest request, @PathParam("userId") String userId) {
-    if (!isContextAllowed(userId)) {
-      return Response.status(Status.FORBIDDEN)
-                     .entity(ErrorInfo.accessError("Access denied"))
-                     .type(MediaType.APPLICATION_JSON)
-                     .cacheControl(noStore())
-                     .build();
+    if (!isContextAllowed(request, userId)) {
+      return accessDenied();
     }
     ContextInfo context = getCurrentContext(userId, request.getLocale());
     return Response.ok(context, MediaType.APPLICATION_JSON).cacheControl(noStore()).build();
@@ -125,17 +131,33 @@ public class JitsiContextResource implements ResourceContainer {
   /**
    * Settings.
    *
+   * @param request the request
    * @return the response
    */
   @GET
   @Path("/settings")
-  public Response settings() {
+  @Produces(MediaType.APPLICATION_JSON)
+  @Operation(
+      summary = "Read the call settings",
+      method = "GET",
+      description = "Use this method to read the settings of the Jitsi connector as the signed-in user, or, when no user is signed in, as a guest whose service token was issued for an invitation. The response is private and not cached.")
+  @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Settings object returned."),
+      @ApiResponse(responseCode = "403", description = "The settings are not available to the current request. Error code: " + ErrorInfo.CODE_ACCESS_ERROR)})
+  public Response settings(@Context HttpServletRequest request) {
+    if (currentUserId() == null && guestClaims(request) == null) {
+      return accessDenied();
+    }
     if (provider != null) {
-      return Response.status(Status.OK).entity(provider.getSettings()).type(MediaType.APPLICATION_JSON).build();
+      return Response.status(Status.OK)
+                     .entity(provider.getSettings())
+                     .type(MediaType.APPLICATION_JSON)
+                     .cacheControl(noStore())
+                     .build();
     }
     return Response.status(Status.INTERNAL_SERVER_ERROR)
                    .entity("{\"error\":\"Jitsi Provider is not registered in webconferencing \"}")
                    .type(MediaType.APPLICATION_JSON)
+                   .cacheControl(noStore())
                    .build();
   }
 
@@ -258,22 +280,55 @@ public class JitsiContextResource implements ResourceContainer {
   }
 
   /**
-   * Returns Internal Auth token for invited guests.
+   * Returns the internal auth token: as is to a signed-in user, and to a
+   * request with no signed-in user only when it presents the invitation of a
+   * call, as a token that opens a guest's call context and the settings only.
    *
    * @param request the request
+   * @param callId the id of the call the caller is invited to
+   * @param inviteId the id of the invitation to that call
    * @return the response
    */
   @GET
   @Path("/token")
   @Produces(MediaType.APPLICATION_JSON)
-  public Response token(@Context HttpServletRequest request) {
-    String token = Jwts.builder()
-                       .setSubject("exo-webconf")
-                       .claim("action", INTERNAL_AUTH.toString().toLowerCase())
-                       .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)))
-                       .signWith(Keys.hmacShaKeyFor(provider.getInternalAuthSecret().getBytes()))
-                       .compact();
-    return Response.ok().entity("{\"token\": \" " + token + "\"}").build();
+  @Operation(
+      summary = "Read the internal auth token",
+      method = "GET",
+      description = "Use this method to read a service token valid 10 minutes. A request with no signed-in user gets it only for a call and an invitation it holds. The response is private and not cached.")
+  @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Token object returned."),
+      @ApiResponse(responseCode = "403", description = "A token is not available to the current request. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "500", description = "The invitation could not be checked. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
+  public Response token(@Context HttpServletRequest request,
+                        @QueryParam("callId") String callId,
+                        @QueryParam("inviteId") String inviteId) {
+    boolean guest = currentUserId() == null;
+    if (guest) {
+      if (isBlank(callId) || isBlank(inviteId)) {
+        return accessDenied();
+      }
+      try {
+        if (!webconferencing.checkInvite(callId, inviteId, IdentityConstants.ANONIM)) {
+          return accessDenied();
+        }
+      } catch (Exception e) {
+        LOG.warn("Cannot check the invitation to call {}", callId, e);
+        return Response.serverError()
+                       .entity(ErrorInfo.serverError("Error checking the invitation"))
+                       .type(MediaType.APPLICATION_JSON)
+                       .cacheControl(noStore())
+                       .build();
+      }
+    }
+    JwtBuilder token = Jwts.builder()
+                           .setSubject("exo-webconf")
+                           .claim("action", INTERNAL_AUTH.toString().toLowerCase())
+                           .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)));
+    if (guest) {
+      token.claim(SCOPE_CLAIM, GUEST_SCOPE);
+    }
+    String jwt = token.signWith(Keys.hmacShaKeyFor(provider.getInternalAuthSecret().getBytes())).compact();
+    return Response.ok().entity("{\"token\": \" " + jwt + "\"}").cacheControl(noStore()).build();
   }
 
   /**
@@ -299,18 +354,19 @@ public class JitsiContextResource implements ResourceContainer {
    * Whether the context of the given id may be returned to the current
    * request: a signed-in user gets their own context only, and a request
    * without a signed-in user gets a guest's context only, never a platform
-   * user's. The endpoint never passes a null or an empty id.
+   * user's, and only with the service token issued for an invitation. The
+   * endpoint never passes a null or an empty id.
    *
+   * @param request the request
    * @param userId the id the context is asked for
    * @return true when the context may be returned
    */
-  boolean isContextAllowed(String userId) {
-    ConversationState state = ConversationState.getCurrent();
-    String currentUserId = state == null || state.getIdentity() == null ? null : state.getIdentity().getUserId();
-    if (currentUserId != null && !IdentityConstants.ANONIM.equals(currentUserId)) {
+  boolean isContextAllowed(HttpServletRequest request, String userId) {
+    String currentUserId = currentUserId();
+    if (currentUserId != null) {
       return currentUserId.equals(userId);
     }
-    if (!userId.startsWith(GUEST_ID_PREFIX)) {
+    if (guestClaims(request) == null || !userId.startsWith(GUEST_ID_PREFIX)) {
       return false;
     }
     try {
@@ -319,6 +375,56 @@ public class JitsiContextResource implements ResourceContainer {
       LOG.warn("Cannot check whether {} is a platform user", userId, e);
       return false;
     }
+  }
+
+  /**
+   * Gives the id of the signed-in user.
+   *
+   * @return the id, or null when no user is signed in
+   */
+  private static String currentUserId() {
+    ConversationState state = ConversationState.getCurrent();
+    String userId = state == null || state.getIdentity() == null ? null : state.getIdentity().getUserId();
+    return userId == null || IdentityConstants.ANONIM.equals(userId) ? null : userId;
+  }
+
+  /**
+   * Reads the claims of the service token the request carries when it is
+   * one issued for an invitation: signed with the internal secret, not
+   * expired and of the guest scope. The token the gateway signs for the
+   * requests it forwards is none of these.
+   *
+   * @param request the request
+   * @return the claims, or null when the request carries no such token
+   */
+  private Claims guestClaims(HttpServletRequest request) {
+    String token = request.getHeader(AUTH_TOKEN_HEADER);
+    if (isBlank(token) || provider == null) {
+      return null;
+    }
+    try {
+      Claims claims = Jwts.parser()
+                          .setSigningKey(Keys.hmacShaKeyFor(provider.getInternalAuthSecret().getBytes()))
+                          .build()
+                          .parseClaimsJws(token.trim())
+                          .getBody();
+      return INTERNAL_AUTH.equals(claims.get("action")) && GUEST_SCOPE.equals(claims.get(SCOPE_CLAIM)) ? claims : null;
+    } catch (Exception e) {
+      LOG.debug("The service token of the request is not a valid guest token: {}", e.getMessage());
+      return null;
+    }
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.isBlank();
+  }
+
+  private static Response accessDenied() {
+    return Response.status(Status.FORBIDDEN)
+                   .entity(ErrorInfo.accessError("Access denied"))
+                   .type(MediaType.APPLICATION_JSON)
+                   .cacheControl(noStore())
+                   .build();
   }
 
   /**
