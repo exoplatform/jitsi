@@ -58,6 +58,8 @@ import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.client.ErrorInfo;
 import org.exoplatform.webconferencing.dao.StorageException;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
+import org.json.JSONObject;
+import org.json.JSONParserConfiguration;
 
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtBuilder;
@@ -74,6 +76,9 @@ class JitsiContextResourceTest {
   private static final String      AUTH_HEADER     = "X-Exoplatform-Auth";
 
   private static final Pattern     TOKEN_PATTERN   = Pattern.compile("\"token\": \" ([^\"]+)\"");
+
+  /** A guest id the token endpoint issues: the given id, a dash and a random UUID. */
+  private static final Pattern     ISSUED_GUEST_ID_PATTERN = Pattern.compile(".+-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
 
   private WebConferencingService   webconferencing;
 
@@ -249,8 +254,15 @@ class JitsiContextResourceTest {
     assertServerError(resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1"));
   }
 
+  /**
+   * A guest token is issued for the id the caller gave followed by a random
+   * UUID, and the response returns that id: the token opens the context of
+   * that id, not of the id the caller gave. Mutant: the id signed as given.
+   *
+   * @throws Exception never
+   */
   @Test
-  void aRequestWithoutSignedInUserGetsAGuestTokenForAnInvitationAndTheGuestIdItTakes() throws Exception {
+  void aRequestWithoutSignedInUserGetsAGuestTokenForAnInvitationAndAnIdMadeFromTheOneItGave() throws Exception {
     when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
     Response response = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
     assertEquals(Status.OK.getStatusCode(), response.getStatus());
@@ -258,11 +270,99 @@ class JitsiContextResourceTest {
     Claims claims = parse(tokenOf(response));
     assertEquals("internal_auth", claims.get("action"));
     assertEquals("guest", claims.get("scope"));
-    assertEquals("guest-ann-lee-1", claims.get("gid"));
+    String issuedId = guestIdOf(response);
+    assertTrue(ISSUED_GUEST_ID_PATTERN.matcher(issuedId).matches(), issuedId);
+    assertTrue(issuedId.startsWith("guest-ann-lee-1-"), issuedId);
+    assertEquals(issuedId, claims.get("gid"));
     long lifetime = claims.getExpiration().getTime() - System.currentTimeMillis();
     assertTrue(lifetime > 0 && lifetime <= TimeUnit.MINUTES.toMillis(10));
-    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(response)), "guest-ann-lee-1"));
+    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(response)), issuedId));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(response)), "guest-ann-lee-1"));
     assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(response)), "guest-bob-kim-2"));
+  }
+
+  /**
+   * Two tokens asked with one guest id are issued for two different ids, and
+   * neither opens the context of the other's id. Mutant: the id signed as
+   * given (one id for both tokens).
+   *
+   * @throws Exception never
+   */
+  @Test
+  void twoTokensAskedWithOneGuestIdAreIssuedForTwoIdsAndNeitherOpensTheOthersContext() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    Response first = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
+    Response second = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
+    String firstId = guestIdOf(first);
+    String secondId = guestIdOf(second);
+    assertFalse(firstId.equals(secondId), firstId);
+    assertEquals(firstId, parse(tokenOf(first)).get("gid"));
+    assertEquals(secondId, parse(tokenOf(second)).get("gid"));
+    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(first)), firstId));
+    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(second)), secondId));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(first)), secondId));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(second)), firstId));
+  }
+
+  /**
+   * The issued id is returned as a JSON string whatever characters the given
+   * id holds — a quote, a backslash, a closing script tag, control characters
+   * — so the response stays valid JSON, with no raw control character, and the
+   * caller reads back the exact id the token holds. Mutants: the id written
+   * between quotes as is; only the quote and the backslash escaped.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theIssuedGuestIdIsReturnedAsAJsonStringWhateverTheGivenIdHolds() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    String givenId = "guest-ann \"o\\lee</script>\t\u0001\u001f-1";
+    Response response = resource.token(requestWithToken(null), "call-1", "invite-1", givenId);
+    assertEquals(Status.OK.getStatusCode(), response.getStatus());
+    assertTrue(((String) response.getEntity()).chars().noneMatch(c -> c < 0x20), (String) response.getEntity());
+    String issuedId = guestIdOf(response);
+    assertTrue(issuedId.startsWith(givenId + "-"), issuedId);
+    assertEquals(issuedId, parse(tokenOf(response)).get("gid"));
+  }
+
+  /**
+   * A given id too long for a call participant id with the random part is cut
+   * first: the issued id holds 255 characters, the start of the given id
+   * followed by a dash and a UUID. A shorter id is kept whole. Mutant: the
+   * given id never cut.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aGivenIdTooLongForACallParticipantIdIsCutSoThatTheIssuedIdFits() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    String longId = "guest-" + "a".repeat(294);
+    String issuedId = guestIdOf(resource.token(requestWithToken(null), "call-1", "invite-1", longId));
+    assertEquals(255, issuedId.length(), issuedId);
+    assertTrue(issuedId.startsWith(longId.substring(0, 218) + "-"), issuedId);
+    assertTrue(ISSUED_GUEST_ID_PATTERN.matcher(issuedId).matches(), issuedId);
+
+    String fittingId = "guest-" + "b".repeat(212);
+    String keptId = guestIdOf(resource.token(requestWithToken(null), "call-1", "invite-1", fittingId));
+    assertEquals(255, keptId.length(), keptId);
+    assertTrue(keptId.startsWith(fittingId + "-"), keptId);
+  }
+
+  /**
+   * A given id cut where a character takes two UTF-16 units is cut before that
+   * character, never between its two halves. Mutant: the surrogate check
+   * removed.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aGivenIdIsNeverCutInTheMiddleOfACharacter() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    String start = "guest-" + "a".repeat(211);
+    String longId = start + "😀" + "b".repeat(40);
+    String issuedId = guestIdOf(resource.token(requestWithToken(null), "call-1", "invite-1", longId));
+    assertEquals(254, issuedId.length(), issuedId);
+    assertTrue(issuedId.startsWith(start + "-"), issuedId);
   }
 
   @Test
@@ -275,6 +375,7 @@ class JitsiContextResourceTest {
     assertEquals("internal_auth", claims.get("action"));
     assertNull(claims.get("scope"));
     assertNull(claims.get("gid"));
+    assertFalse(json(response).has("guestId"));
     verify(webconferencing, never()).checkInvite(anyString(), anyString(), anyString());
   }
 
@@ -355,6 +456,21 @@ class JitsiContextResourceTest {
     Matcher matcher = TOKEN_PATTERN.matcher((String) response.getEntity());
     assertTrue(matcher.find());
     return matcher.group(1);
+  }
+
+  /** The guest id a token response returns, read as strict JSON. */
+  private String guestIdOf(Response response) {
+    return json(response).getString("guestId");
+  }
+
+  /**
+   * A token response's body, read by org.json in strict mode: it fails on a
+   * single-quoted or unescaped value. Strict mode still accepts a raw control
+   * character in a string, which the call page's parser refuses: the test of
+   * the escaped id checks that separately.
+   */
+  private JSONObject json(Response response) {
+    return new JSONObject((String) response.getEntity(), new JSONParserConfiguration().withStrictMode(true));
   }
 
   private Claims parse(String token) {
