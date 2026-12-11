@@ -33,6 +33,13 @@
   <name>eXo Jitsi :: Webapp</name>
   <description>eXo Jitsi web application of portal extension</description>
 
+  <properties>
+    <!-- The parent's default is 1.0, which a module getting its first test
+         cannot meet: a single test class covers the gateway's HTTP client
+         only (measured 0.0). Raise it once more of the module is tested. -->
+    <exo.test.coverage.ratio>0</exo.test.coverage.ratio>
+  </properties>
+
   <dependencies>
     <!-- My Connector -->
     <dependency>

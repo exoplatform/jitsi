@@ -188,7 +188,7 @@ public class JitsiGateway extends AbstractHttpServlet {
       LOG.warn("Cannot create SSLConnectionSockerFactory: {}", e.getMessage());
     }
 
-    try (CloseableHttpClient httpClient = HttpClients.custom().setSSLSocketFactory(sslSF).build();
+    try (CloseableHttpClient httpClient = createHttpClient(sslSF);
         CloseableHttpResponse response = httpClient.execute(request)) {
       for (Header header : response.getAllHeaders()) {
         if (!header.getName().equals(TRANSFER_ENCODING_HEADER)) {
@@ -231,6 +231,21 @@ public class JitsiGateway extends AbstractHttpServlet {
         LOG.error("Cannot write response", ex.getMessage());
       }
     }
+  }
+
+  /**
+   * Creates the client of one forwarded request. It keeps no cookie store and
+   * parses no {@code Set-Cookie}: the gateway sets the browser's cookies on the
+   * request itself and copies the response headers, which the client leaves
+   * untouched. With cookie management on, the default cookie spec rejects an
+   * RFC 1123 {@code Expires} date and logs a WARN for each response that
+   * carries one.
+   *
+   * @param sslSocketFactory the SSL socket factory
+   * @return the HTTP client
+   */
+  static CloseableHttpClient createHttpClient(SSLConnectionSocketFactory sslSocketFactory) {
+    return HttpClients.custom().setSSLSocketFactory(sslSocketFactory).disableCookieManagement().build();
   }
 
   /**
