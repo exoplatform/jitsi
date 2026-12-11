@@ -51,13 +51,17 @@ import org.exoplatform.services.organization.UserStatus;
 import org.exoplatform.services.security.ConversationState;
 import org.exoplatform.services.security.Identity;
 import org.exoplatform.services.security.IdentityConstants;
+import org.exoplatform.webconferencing.CallState;
 import org.exoplatform.webconferencing.ContextInfo;
 import org.exoplatform.webconferencing.Utils;
 import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.client.ErrorInfo;
+import org.exoplatform.webconferencing.dao.StorageException;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
+import org.json.JSONObject;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import jakarta.servlet.http.HttpServletRequest;
@@ -72,6 +76,9 @@ class JitsiContextResourceTest {
 
   private static final Pattern     TOKEN_PATTERN   = Pattern.compile("\"token\": \" ([^\"]+)\"");
 
+  /** A guest id the token endpoint issues: the given id, a dash and a random UUID. */
+  private static final Pattern     ISSUED_GUEST_ID_PATTERN = Pattern.compile(".+-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
+
   private WebConferencingService   webconferencing;
 
   private JitsiProvider            provider;
@@ -81,8 +88,9 @@ class JitsiContextResourceTest {
   private JitsiContextResource     resource;
 
   @BeforeEach
-  void setUp() {
+  void setUp() throws Exception {
     webconferencing = mock(WebConferencingService.class);
+    when(webconferencing.getUserCalls(anyString())).thenReturn(new CallState[0]);
     provider = mock(JitsiProvider.class);
     when(provider.getInternalAuthSecret()).thenReturn(INTERNAL_SECRET);
     when(provider.getExternalAuthSecret()).thenReturn(EXTERNAL_SECRET);
@@ -144,85 +152,236 @@ class JitsiContextResourceTest {
   }
 
   @Test
-  void aRequestWithoutSignedInUserGetsAGuestContextOnly() throws Exception {
+  void aRequestWithoutSignedInUserGetsTheContextOfItsOwnGuestOnly() throws Exception {
     when(userHandler.findUserByName("guest-john", UserStatus.ANY)).thenReturn(mock(User.class));
-    HttpServletRequest request = requestWithToken(guestToken(INTERNAL_SECRET, 10));
+    HttpServletRequest request = requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1"));
     assertTrue(resource.isContextAllowed(request, "guest-ann-lee-1"));
+    assertFalse(resource.isContextAllowed(request, "guest-bob-kim-2"));
     assertFalse(resource.isContextAllowed(request, "john"));
-    assertFalse(resource.isContextAllowed(request, "guest-john"));
+    HttpServletRequest platformUserRequest = requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-john"));
+    assertFalse(resource.isContextAllowed(platformUserRequest, "guest-john"));
   }
 
   @Test
   void anAnonymousStateIsTreatedAsNoSignedInUser() {
     signIn(IdentityConstants.ANONIM);
-    HttpServletRequest request = requestWithToken(guestToken(INTERNAL_SECRET, 10));
+    HttpServletRequest request = requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1"));
     assertTrue(resource.isContextAllowed(request, "guest-ann-lee-1"));
     assertFalse(resource.isContextAllowed(request, "john"));
   }
 
   @Test
+  void aGuestContextIsRefusedWhenAGuestTokenHoldsNoGuestId() {
+    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, 10, null)), "guest-ann-lee-1"));
+  }
+
+  @Test
+  void aGuestContextIsRefusedOnceACallHoldsTheGuest() throws Exception {
+    when(webconferencing.getUserCalls("guest-ann-lee-1")).thenReturn(new CallState[] { new CallState("call-1", CallState.STARTED) });
+    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1")), "guest-ann-lee-1"));
+  }
+
+  @Test
   void aGuestContextIsRefusedWhenUsersCannotBeRead() throws Exception {
     when(userHandler.findUserByName("guest-ann-lee-1", UserStatus.ANY)).thenThrow(new IllegalStateException("unavailable"));
-    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, 10)), "guest-ann-lee-1"));
+    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1")), "guest-ann-lee-1"));
+  }
+
+  @Test
+  void aGuestContextIsRefusedWhenCallsCannotBeRead() throws Exception {
+    when(webconferencing.getUserCalls("guest-ann-lee-1")).thenThrow(new StorageException("unavailable"));
+    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1")), "guest-ann-lee-1"));
   }
 
   @Test
   void aGuestContextIsRefusedWithoutTheTokenIssuedForAnInvitation() {
     assertFalse(resource.isContextAllowed(requestWithToken(null), "guest-ann-lee-1"));
     assertFalse(resource.isContextAllowed(requestWithToken(gatewayToken(INTERNAL_SECRET)), "guest-ann-lee-1"));
-    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(EXTERNAL_SECRET, 10)), "guest-ann-lee-1"));
-    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, -1)), "guest-ann-lee-1"));
+    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(EXTERNAL_SECRET, 10, "guest-ann-lee-1")), "guest-ann-lee-1"));
+    assertFalse(resource.isContextAllowed(requestWithToken(guestToken(INTERNAL_SECRET, -1, "guest-ann-lee-1")), "guest-ann-lee-1"));
     assertFalse(resource.isContextAllowed(requestWithToken("not-a-token"), "guest-ann-lee-1"));
   }
 
   @Test
-  void aRequestWithoutSignedInUserGetsNoTokenWithoutAnInvitation() throws Exception {
+  void aRequestWithoutSignedInUserGetsNoTokenWithoutAnInvitationAndAGuestId() throws Exception {
     HttpServletRequest request = requestWithToken(null);
-    assertAccessDenied(resource.token(request, null, null));
-    assertAccessDenied(resource.token(request, "call-1", null));
-    assertAccessDenied(resource.token(request, null, "invite-1"));
-    assertAccessDenied(resource.token(request, " ", "invite-1"));
-    assertAccessDenied(resource.token(request, "call-1", ""));
+    assertAccessDenied(resource.token(request, null, null, null));
+    assertAccessDenied(resource.token(request, "call-1", null, "guest-ann-lee-1"));
+    assertAccessDenied(resource.token(request, null, "invite-1", "guest-ann-lee-1"));
+    assertAccessDenied(resource.token(request, " ", "invite-1", "guest-ann-lee-1"));
+    assertAccessDenied(resource.token(request, "call-1", "", "guest-ann-lee-1"));
+    assertAccessDenied(resource.token(request, "call-1", "invite-1", null));
+    assertAccessDenied(resource.token(request, "call-1", "invite-1", " "));
     verify(webconferencing, never()).checkInvite(anyString(), anyString(), anyString());
   }
 
   @Test
   void aRequestWithoutSignedInUserGetsNoTokenForAnInvitationTheCallDoesNotHold() throws Exception {
     when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(false);
-    assertAccessDenied(resource.token(requestWithToken(null), "call-1", "invite-1"));
+    assertAccessDenied(resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1"));
     signIn(IdentityConstants.ANONIM);
-    assertAccessDenied(resource.token(requestWithToken(null), "call-1", "invite-1"));
+    assertAccessDenied(resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1"));
   }
 
   @Test
-  void aRequestWithoutSignedInUserGetsAGuestTokenForAnInvitation() throws Exception {
+  void aRequestWithoutSignedInUserGetsNoTokenForAnIdOfAnotherKind() throws Exception {
     when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
-    Response response = resource.token(requestWithToken(null), "call-1", "invite-1");
+    when(userHandler.findUserByName("guest-john", UserStatus.ANY)).thenReturn(mock(User.class));
+    HttpServletRequest request = requestWithToken(null);
+    assertAccessDenied(resource.token(request, "call-1", "invite-1", "john"));
+    assertAccessDenied(resource.token(request, "call-1", "invite-1", "guest-john"));
+  }
+
+  @Test
+  void aRequestWithoutSignedInUserGetsNoTokenForAGuestACallHolds() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    when(webconferencing.getUserCalls("guest-ann-lee-1")).thenReturn(new CallState[] { new CallState("call-2", CallState.STARTED) });
+    assertAccessDenied(resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1"));
+  }
+
+  @Test
+  void aTokenIsNotIssuedWhenThePlatformUsersCannotBeRead() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    when(userHandler.findUserByName("guest-ann-lee-1", UserStatus.ANY)).thenThrow(new IllegalStateException("unavailable"));
+    assertServerError(resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1"));
+  }
+
+  @Test
+  void aTokenIsNotIssuedWhenTheCallsCannotBeRead() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    when(webconferencing.getUserCalls("guest-ann-lee-1")).thenThrow(new StorageException("unavailable"));
+    assertServerError(resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1"));
+  }
+
+  /**
+   * A guest token is issued for the id the caller gave followed by a random
+   * UUID, and the response returns that id: the token opens the context of
+   * that id, not of the id the caller gave. Mutant: the id signed as given.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aRequestWithoutSignedInUserGetsAGuestTokenForAnInvitationAndAnIdMadeFromTheOneItGave() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    Response response = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
     assertEquals(Status.OK.getStatusCode(), response.getStatus());
     assertNoStore(response);
     Claims claims = parse(tokenOf(response));
     assertEquals("internal_auth", claims.get("action"));
     assertEquals("guest", claims.get("scope"));
+    String issuedId = guestIdOf(response);
+    assertTrue(ISSUED_GUEST_ID_PATTERN.matcher(issuedId).matches(), issuedId);
+    assertTrue(issuedId.startsWith("guest-ann-lee-1-"), issuedId);
+    assertEquals(issuedId, claims.get("gid"));
     long lifetime = claims.getExpiration().getTime() - System.currentTimeMillis();
     assertTrue(lifetime > 0 && lifetime <= TimeUnit.MINUTES.toMillis(10));
+    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(response)), issuedId));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(response)), "guest-ann-lee-1"));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(response)), "guest-bob-kim-2"));
+  }
+
+  /**
+   * Two tokens asked with one guest id are issued for two different ids, and
+   * neither opens the context of the other's id. Mutant: the id signed as
+   * given (one id for both tokens).
+   *
+   * @throws Exception never
+   */
+  @Test
+  void twoTokensAskedWithOneGuestIdAreIssuedForTwoIdsAndNeitherOpensTheOthersContext() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    Response first = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
+    Response second = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
+    String firstId = guestIdOf(first);
+    String secondId = guestIdOf(second);
+    assertFalse(firstId.equals(secondId), firstId);
+    assertEquals(firstId, parse(tokenOf(first)).get("gid"));
+    assertEquals(secondId, parse(tokenOf(second)).get("gid"));
+    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(first)), firstId));
+    assertTrue(resource.isContextAllowed(requestWithToken(tokenOf(second)), secondId));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(first)), secondId));
+    assertFalse(resource.isContextAllowed(requestWithToken(tokenOf(second)), firstId));
+  }
+
+  /**
+   * The issued id is returned as a JSON string whatever characters the given
+   * id holds — a quote, a backslash, a closing script tag, control characters
+   * — so the response stays valid JSON, with no raw control character, and the
+   * caller reads back the exact id the token holds. Mutants: the id written
+   * between quotes as is; only the quote and the backslash escaped.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theIssuedGuestIdIsReturnedAsAJsonStringWhateverTheGivenIdHolds() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    String givenId = "guest-ann \"o\\lee</script>\t\u0001\u001f-1";
+    Response response = resource.token(requestWithToken(null), "call-1", "invite-1", givenId);
+    assertEquals(Status.OK.getStatusCode(), response.getStatus());
+    assertTrue(((String) response.getEntity()).chars().noneMatch(c -> c < 0x20), (String) response.getEntity());
+    String issuedId = guestIdOf(response);
+    assertTrue(issuedId.startsWith(givenId + "-"), issuedId);
+    assertEquals(issuedId, parse(tokenOf(response)).get("gid"));
+  }
+
+  /**
+   * A given id too long for a call participant id with the random part is cut
+   * first: the issued id holds 255 characters, the start of the given id
+   * followed by a dash and a UUID. A shorter id is kept whole. Mutant: the
+   * given id never cut.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aGivenIdTooLongForACallParticipantIdIsCutSoThatTheIssuedIdFits() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    String longId = "guest-" + "a".repeat(294);
+    String issuedId = guestIdOf(resource.token(requestWithToken(null), "call-1", "invite-1", longId));
+    assertEquals(255, issuedId.length(), issuedId);
+    assertTrue(issuedId.startsWith(longId.substring(0, 218) + "-"), issuedId);
+    assertTrue(ISSUED_GUEST_ID_PATTERN.matcher(issuedId).matches(), issuedId);
+
+    String fittingId = "guest-" + "b".repeat(212);
+    String keptId = guestIdOf(resource.token(requestWithToken(null), "call-1", "invite-1", fittingId));
+    assertEquals(255, keptId.length(), keptId);
+    assertTrue(keptId.startsWith(fittingId + "-"), keptId);
+  }
+
+  /**
+   * A given id cut where a character takes two UTF-16 units is cut before that
+   * character, never between its two halves. Mutant: the surrogate check
+   * removed.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aGivenIdIsNeverCutInTheMiddleOfACharacter() throws Exception {
+    when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenReturn(true);
+    String start = "guest-" + "a".repeat(211);
+    String longId = start + "😀" + "b".repeat(40);
+    String issuedId = guestIdOf(resource.token(requestWithToken(null), "call-1", "invite-1", longId));
+    assertEquals(254, issuedId.length(), issuedId);
+    assertTrue(issuedId.startsWith(start + "-"), issuedId);
   }
 
   @Test
   void aSignedInUserGetsTheTokenWithoutInvitationAndWithoutTheGuestScope() throws Exception {
     signIn("john");
-    Response response = resource.token(requestWithToken(null), null, null);
+    Response response = resource.token(requestWithToken(null), null, null, null);
     assertEquals(Status.OK.getStatusCode(), response.getStatus());
     assertNoStore(response);
     Claims claims = parse(tokenOf(response));
     assertEquals("internal_auth", claims.get("action"));
     assertNull(claims.get("scope"));
+    assertNull(claims.get("gid"));
+    assertFalse(json(response).has("guestId"));
     verify(webconferencing, never()).checkInvite(anyString(), anyString(), anyString());
   }
 
   @Test
   void aTokenIsNotIssuedWhenTheInvitationCannotBeChecked() throws Exception {
     when(webconferencing.checkInvite("call-1", "invite-1", IdentityConstants.ANONIM)).thenThrow(new IllegalStateException("unavailable"));
-    Response response = resource.token(requestWithToken(null), "call-1", "invite-1");
+    Response response = resource.token(requestWithToken(null), "call-1", "invite-1", "guest-ann-lee-1");
     assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
     assertNoStore(response);
     assertEquals(ErrorInfo.CODE_SERVER_ERROR, ((ErrorInfo) response.getEntity()).getCode());
@@ -232,8 +391,8 @@ class JitsiContextResourceTest {
   void theSettingsAreRefusedToARequestWithoutSignedInUserAndWithoutTheTokenIssuedForAnInvitation() {
     assertAccessDenied(resource.settings(requestWithToken(null)));
     assertAccessDenied(resource.settings(requestWithToken(gatewayToken(INTERNAL_SECRET))));
-    assertAccessDenied(resource.settings(requestWithToken(guestToken(EXTERNAL_SECRET, 10))));
-    assertAccessDenied(resource.settings(requestWithToken(guestToken(INTERNAL_SECRET, -1))));
+    assertAccessDenied(resource.settings(requestWithToken(guestToken(EXTERNAL_SECRET, 10, "guest-ann-lee-1"))));
+    assertAccessDenied(resource.settings(requestWithToken(guestToken(INTERNAL_SECRET, -1, "guest-ann-lee-1"))));
     signIn(IdentityConstants.ANONIM);
     assertAccessDenied(resource.settings(requestWithToken(gatewayToken(INTERNAL_SECRET))));
     verify(provider, never()).getSettings();
@@ -243,7 +402,7 @@ class JitsiContextResourceTest {
   void theSettingsAreReturnedToAGuestWithTheTokenIssuedForAnInvitationAndToASignedInUser() {
     JitsiProvider.JitsiSettings settings = mock(JitsiProvider.JitsiSettings.class);
     when(provider.getSettings()).thenReturn(settings);
-    Response guest = resource.settings(requestWithToken(guestToken(INTERNAL_SECRET, 10)));
+    Response guest = resource.settings(requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1")));
     assertEquals(Status.OK.getStatusCode(), guest.getStatus());
     assertEquals(settings, guest.getEntity());
     assertNoStore(guest);
@@ -256,7 +415,7 @@ class JitsiContextResourceTest {
 
   @Test
   void aTokenOfTheExternalActionIsNotAGuestTokenWhateverItsScope() {
-    HttpServletRequest request = requestWithToken(guestTokenOfAction("external_auth", INTERNAL_SECRET));
+    HttpServletRequest request = requestWithToken(guestTokenOfAction("external_auth", INTERNAL_SECRET, "guest-ann-lee-1"));
     assertFalse(resource.isContextAllowed(request, "guest-ann-lee-1"));
     assertAccessDenied(resource.settings(request));
     verify(provider, never()).getSettings();
@@ -278,6 +437,12 @@ class JitsiContextResourceTest {
     assertEquals(ErrorInfo.CODE_ACCESS_ERROR, ((ErrorInfo) response.getEntity()).getCode());
   }
 
+  private void assertServerError(Response response) {
+    assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
+    assertNoStore(response);
+    assertEquals(ErrorInfo.CODE_SERVER_ERROR, ((ErrorInfo) response.getEntity()).getCode());
+  }
+
   private void assertNoStore(Response response) {
     CacheControl cacheControl = (CacheControl) response.getMetadata().getFirst("Cache-Control");
     assertNotNull(cacheControl, "the response carries no Cache-Control");
@@ -292,6 +457,21 @@ class JitsiContextResourceTest {
     return matcher.group(1);
   }
 
+  /** The guest id a token response returns, read by org.json's default parser. */
+  private String guestIdOf(Response response) {
+    return json(response).getString("guestId");
+  }
+
+  /**
+   * A token response's body, read by the default parser of org.json: it
+   * accepts a single-quoted value and most raw control characters in a
+   * string, which the call page's parser refuses. The test of the escaped id
+   * checks the raw control characters separately.
+   */
+  private JSONObject json(Response response) {
+    return new JSONObject((String) response.getEntity());
+  }
+
   private Claims parse(String token) {
     return Jwts.parser().setSigningKey(Keys.hmacShaKeyFor(INTERNAL_SECRET.getBytes())).build().parseClaimsJws(token).getBody();
   }
@@ -303,22 +483,25 @@ class JitsiContextResourceTest {
   }
 
   /** The token the issuing endpoint gives a guest, signed with the given secret. */
-  private String guestToken(String secret, int minutesToLive) {
-    return Jwts.builder()
-               .setSubject("exo-webconf")
-               .claim("action", "internal_auth")
-               .claim("scope", "guest")
-               .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(minutesToLive)))
-               .signWith(Keys.hmacShaKeyFor(secret.getBytes()))
-               .compact();
+  private String guestToken(String secret, int minutesToLive, String guestId) {
+    JwtBuilder builder = Jwts.builder()
+                             .setSubject("exo-webconf")
+                             .claim("action", "internal_auth")
+                             .claim("scope", "guest")
+                             .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(minutesToLive)));
+    if (guestId != null) {
+      builder.claim("gid", guestId);
+    }
+    return builder.signWith(Keys.hmacShaKeyFor(secret.getBytes())).compact();
   }
 
-  /** A token of the guest scope with the given action, signed with the given secret. */
-  private String guestTokenOfAction(String action, String secret) {
+  /** A token of the guest scope for a guest id with the given action, signed with the given secret. */
+  private String guestTokenOfAction(String action, String secret, String guestId) {
     return Jwts.builder()
                .setSubject("exo-webconf")
                .claim("action", action)
                .claim("scope", "guest")
+               .claim("gid", guestId)
                .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)))
                .signWith(Keys.hmacShaKeyFor(secret.getBytes()))
                .compact();
