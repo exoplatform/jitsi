@@ -59,6 +59,8 @@ import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
 import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
+import org.exoplatform.webconferencing.jitsi.util.GatewayPaths;
+import org.exoplatform.webconferencing.jitsi.util.GatewayPaths.Action;
 
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
@@ -67,17 +69,6 @@ import io.jsonwebtoken.security.Keys;
  * The Class JitsiCallGateway.
  */
 public class JitsiGateway extends AbstractHttpServlet {
-
-  /**
-   * The Enum Action.
-   */
-  private enum Action {
-
-    /** The external auth. */
-    EXTERNAL_AUTH,
-    /** The internal auth. */
-    INTERNAL_AUTH
-  }
 
   /** The Constant serialVersionUID. */
   private static final long   serialVersionUID           = -6075521943684342671L;
@@ -117,7 +108,7 @@ public class JitsiGateway extends AbstractHttpServlet {
         uri = uri.substring(uri.indexOf("/jitsi") + 6);
         if (req.getRequestURI().startsWith("/jitsi/portal/")) {
           String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
-          forward(requestUrl, Action.INTERNAL_AUTH, jitsiProvider.getInternalAuthSecret(), req, resp);
+          forward(requestUrl, GatewayPaths.actionFor(req.getRequestURI()), jitsiProvider.getInternalAuthSecret(), req, resp);
         } else if (req.getRequestURI().startsWith("/jitsi/resources")) {
           // TODO: separate the Gateway from local resources, make two .wars
           handleResourceRequest(uri, httpRequest, httpResponse);
@@ -161,25 +152,23 @@ public class JitsiGateway extends AbstractHttpServlet {
       request = post;
     }
 
-    String authHeader;
     // TODO: Use servlet forwarding for accessing internal resources. Solve the issue with filters (not invoked when forwarding)
-    if (action == Action.INTERNAL_AUTH) {
-      // Pass cookies for internal auth
+    if (action != Action.EXTERNAL_AUTH) {
+      // Pass cookies for internal requests
       String cookies = getCookiesAsString(req);
       if (cookies != null) {
         request.setHeader("Cookie", cookies);
       }
-      authHeader = AUTH_TOKEN_HEADER;
-    } else {
-      authHeader = EXTERNAL_AUTH_TOKEN_HEADER;
     }
-    String token = Jwts.builder()
-                       .setSubject("exo-webconf")
-                       .claim("action", action.toString().toLowerCase())
-                       .signWith(Keys.hmacShaKeyFor(secret.getBytes()))
-                       .compact();
-
-    request.setHeader(authHeader, token);
+    if (action != Action.NO_AUTH) {
+      String authHeader = action == Action.INTERNAL_AUTH ? AUTH_TOKEN_HEADER : EXTERNAL_AUTH_TOKEN_HEADER;
+      String token = Jwts.builder()
+                         .setSubject("exo-webconf")
+                         .claim("action", action.toString().toLowerCase())
+                         .signWith(Keys.hmacShaKeyFor(secret.getBytes()))
+                         .compact();
+      request.setHeader(authHeader, token);
+    }
     // XXX: working with invalid SSL
     SSLContextBuilder builder = new SSLContextBuilder();
     try {
