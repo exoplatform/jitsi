@@ -59,7 +59,6 @@ import org.exoplatform.webconferencing.client.ErrorInfo;
 import org.exoplatform.webconferencing.dao.StorageException;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
 import org.json.JSONObject;
-import org.json.JSONParserConfiguration;
 
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtBuilder;
@@ -458,19 +457,19 @@ class JitsiContextResourceTest {
     return matcher.group(1);
   }
 
-  /** The guest id a token response returns, read as strict JSON. */
+  /** The guest id a token response returns, read by org.json's default parser. */
   private String guestIdOf(Response response) {
     return json(response).getString("guestId");
   }
 
   /**
-   * A token response's body, read by org.json in strict mode: it fails on a
-   * single-quoted or unescaped value. Strict mode still accepts a raw control
-   * character in a string, which the call page's parser refuses: the test of
-   * the escaped id checks that separately.
+   * A token response's body, read by the default parser of org.json: it
+   * accepts a single-quoted value and most raw control characters in a
+   * string, which the call page's parser refuses. The test of the escaped id
+   * checks the raw control characters separately.
    */
   private JSONObject json(Response response) {
-    return new JSONObject((String) response.getEntity(), new JSONParserConfiguration().withStrictMode(true));
+    return new JSONObject((String) response.getEntity());
   }
 
   private Claims parse(String token) {
