@@ -473,7 +473,7 @@ class JitsiContextResourceTest {
   }
 
   private Claims parse(String token) {
-    return Jwts.parser().setSigningKey(Keys.hmacShaKeyFor(INTERNAL_SECRET.getBytes())).build().parseClaimsJws(token).getBody();
+    return Jwts.parser().setSigningKey(Keys.hmacShaKeyFor(INTERNAL_SECRET.getBytes())).parseClaimsJws(token).getBody();
   }
 
   private HttpServletRequest requestWithToken(String token) {

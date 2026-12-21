@@ -458,7 +458,6 @@ public class JitsiContextResource implements ResourceContainer {
     try {
       Claims claims = Jwts.parser()
                           .setSigningKey(Keys.hmacShaKeyFor(provider.getInternalAuthSecret().getBytes()))
-                          .build()
                           .parseClaimsJws(token.trim())
                           .getBody();
       return INTERNAL_AUTH.equals(claims.get("action")) && GUEST_SCOPE.equals(claims.get(SCOPE_CLAIM)) ? claims : null;
