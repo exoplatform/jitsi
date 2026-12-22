@@ -394,7 +394,7 @@ public class JitsiContextResource implements ResourceContainer {
       method = "GET",
       description = "Use this method to read the token, valid 10 minutes, that opens one call on the Jitsi server. A signed-in user gets it for a call they are on; a request with no signed-in user gets it with the service token of a guest the call holds. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Token object returned."),
-      @ApiResponse(responseCode = "403", description = "The call does not exist or the caller is not on it. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "403", description = "The call does not exist, its id is not in lower case or the caller is not on it. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
       @ApiResponse(responseCode = "500", description = "The call could not be read. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
   public Response callToken(@Context HttpServletRequest request,
                             @QueryParam("callId") String callId,
@@ -408,8 +408,8 @@ public class JitsiContextResource implements ResourceContainer {
     if (isBlank(userId) || isBlank(callId)) {
       return accessDenied();
     }
-    // Jitsi compares the names of the rooms in lower case, and the call page
-    // creates its calls under lower case ids only
+    // Jitsi compares the names of the rooms in lower case. The Jitsi connector
+    // creates its calls under slugified ids, which are in lower case
     if (!callId.equals(callId.toLowerCase(Locale.ROOT))) {
       return accessDenied();
     }

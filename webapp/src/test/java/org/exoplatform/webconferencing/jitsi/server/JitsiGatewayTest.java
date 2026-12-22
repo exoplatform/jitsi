@@ -20,7 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
@@ -50,6 +53,7 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 
 import jakarta.servlet.ReadListener;
+import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
@@ -168,10 +172,28 @@ class JitsiGatewayTest {
     get("/jitsi/portal/rest/jitsi/calltoken", "caller-token");
     assertEquals("/portal/rest/jitsi/calltoken", receivedPath);
     assertNull(received.getFirst("X-Exoplatform-External-Auth"));
+    assertNull(received.getFirst("X-Exoplatform-Auth"));
     assertEquals("probe=1;", received.getFirst("Cookie"));
+
+    get("/jitsi/portal/rest/jitsi/userinfo", null);
+    assertEquals("/portal/rest/jitsi/userinfo", receivedPath);
+    assertNotNull(received.getFirst("X-Exoplatform-Auth"));
+  }
+
+  @Test
+  void aLocalResourceIsNotRequestedFromAnotherServer() throws Exception {
+    ServletContext context = mock(ServletContext.class);
+    HttpServletResponse response = get("/jitsi/resources/pages/none.html", null, context);
+    assertNull(received);
+    verify(context).getResourceAsStream("/pages/none.html");
+    verify(response).sendError(eq(404), anyString());
   }
 
   private void get(String uri, String callerToken) throws Exception {
+    get(uri, callerToken, mock(ServletContext.class));
+  }
+
+  private HttpServletResponse get(String uri, String callerToken, ServletContext context) throws Exception {
     JitsiProvider.JitsiSettings settings = mock(JitsiProvider.JitsiSettings.class);
     when(settings.getUrl()).thenReturn("http://" + address() + "/jitsi-server");
     JitsiProvider provider = mock(JitsiProvider.class);
@@ -181,10 +203,12 @@ class JitsiGatewayTest {
     HttpServletRequest request = request(callerToken);
     HttpServletResponse response = mock(HttpServletResponse.class);
     when(request.getRequestURI()).thenReturn(uri);
+    when(request.getServletContext()).thenReturn(context);
     when(request.getScheme()).thenReturn("http");
     when(request.getServerName()).thenReturn(server.getAddress().getHostString());
     when(request.getServerPort()).thenReturn(server.getAddress().getPort());
     new JitsiGateway().route(provider, request, response);
+    return response;
   }
 
   private static ServletInputStream inputStream(String content) {
