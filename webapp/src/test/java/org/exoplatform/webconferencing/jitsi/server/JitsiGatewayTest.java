@@ -23,8 +23,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -41,11 +43,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import org.exoplatform.webconferencing.jitsi.JitsiProvider;
 import org.exoplatform.webconferencing.jitsi.util.GatewayPaths.Action;
 
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 
+import jakarta.servlet.ReadListener;
+import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -64,11 +69,17 @@ class JitsiGatewayTest {
 
   private Headers             received;
 
+  private String              receivedPath;
+
+  private String              receivedBody;
+
   @BeforeEach
   void startServer() throws Exception {
     server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     server.createContext("/", exchange -> {
       received = exchange.getRequestHeaders();
+      receivedPath = exchange.getRequestURI().toString();
+      receivedBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
       exchange.getResponseHeaders().add("Set-Cookie", RFC_1123_COOKIE);
       exchange.getResponseHeaders().add("Set-Cookie", SESSION_COOKIE);
       exchange.sendResponseHeaders(204, -1);
@@ -131,8 +142,82 @@ class JitsiGatewayTest {
     assertEquals("probe=1;", received.getFirst("Cookie"));
   }
 
+  @Test
+  void aPostForTheJitsiServerCarriesItsBody() throws Exception {
+    HttpServletRequest request = request("caller-token");
+    when(request.getMethod()).thenReturn("POST");
+    when(request.getContentType()).thenReturn("text/plain; charset=utf-8");
+    when(request.getInputStream()).thenReturn(inputStream("recording-token"));
+    new JitsiGateway().forward(serverUrl(), Action.CALLER_AUTH, null, request, mock(HttpServletResponse.class));
+    assertEquals("recording-token", receivedBody);
+    assertEquals(List.of("caller-token"), received.get("X-Exoplatform-External-Auth"));
+  }
+
+  @Test
+  void aRequestIsRoutedToTheJitsiServerOrToThePortalByItsPath() throws Exception {
+    get("/jitsi/api/v1/calls/call-1/uploadLink", null);
+    assertEquals("/jitsi-server/api/v1/calls/call-1/uploadLink", receivedPath);
+    assertNull(received.getFirst("X-Exoplatform-External-Auth"));
+    assertNull(received.getFirst("X-Exoplatform-Auth"));
+    assertNull(received.getFirst("Cookie"));
+
+    get("/jitsi/api/v1/calls/call-1/token", "caller-token");
+    assertEquals("/jitsi-server/api/v1/calls/call-1/token", receivedPath);
+    assertEquals(List.of("caller-token"), received.get("X-Exoplatform-External-Auth"));
+
+    get("/jitsi/portal/rest/jitsi/calltoken", "caller-token");
+    assertEquals("/portal/rest/jitsi/calltoken", receivedPath);
+    assertNull(received.getFirst("X-Exoplatform-External-Auth"));
+    assertEquals("probe=1;", received.getFirst("Cookie"));
+  }
+
+  private void get(String uri, String callerToken) throws Exception {
+    JitsiProvider.JitsiSettings settings = mock(JitsiProvider.JitsiSettings.class);
+    when(settings.getUrl()).thenReturn("http://" + address() + "/jitsi-server");
+    JitsiProvider provider = mock(JitsiProvider.class);
+    when(provider.getSettings()).thenReturn(settings);
+    when(provider.getInternalAuthSecret()).thenReturn(SECRET);
+
+    HttpServletRequest request = request(callerToken);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    when(request.getRequestURI()).thenReturn(uri);
+    when(request.getScheme()).thenReturn("http");
+    when(request.getServerName()).thenReturn(server.getAddress().getHostString());
+    when(request.getServerPort()).thenReturn(server.getAddress().getPort());
+    new JitsiGateway().route(provider, request, response);
+  }
+
+  private static ServletInputStream inputStream(String content) {
+    ByteArrayInputStream bytes = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8));
+    return new ServletInputStream() {
+      @Override
+      public int read() {
+        return bytes.read();
+      }
+
+      @Override
+      public boolean isFinished() {
+        return bytes.available() == 0;
+      }
+
+      @Override
+      public boolean isReady() {
+        return true;
+      }
+
+      @Override
+      public void setReadListener(ReadListener listener) {
+        throw new UnsupportedOperationException();
+      }
+    };
+  }
+
+  private String address() {
+    return server.getAddress().getHostString() + ":" + server.getAddress().getPort();
+  }
+
   private String serverUrl() {
-    return "http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort() + "/api/v1/calls/call-1";
+    return "http://" + address() + "/api/v1/calls/call-1";
   }
 
   private HttpServletRequest request(String callerToken) {

@@ -102,24 +102,34 @@ public class JitsiGateway extends AbstractHttpServlet {
     final AsyncContext ctx = httpRequest.startAsync();
     ctx.start(new Runnable() {
       public void run() {
-        HttpServletRequest req = (HttpServletRequest) ctx.getRequest();
-        HttpServletResponse resp = (HttpServletResponse) ctx.getResponse();
-        String uri = req.getRequestURI() + (req.getQueryString() != null ? "?" + req.getQueryString() : "");
-        uri = uri.substring(uri.indexOf("/jitsi") + 6);
-        Action action = GatewayPaths.actionFor(req.getRequestURI());
-        if (GatewayPaths.isPortalPath(req.getRequestURI())) {
-          String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
-          forward(requestUrl, action, jitsiProvider.getInternalAuthSecret(), req, resp);
-        } else if (req.getRequestURI().startsWith("/jitsi/resources")) {
-          // TODO: separate the Gateway from local resources, make two .wars
-          handleResourceRequest(uri, httpRequest, httpResponse);
-        } else {
-          String requestUrl = new StringBuilder(jitsiProvider.getSettings().getUrl()).append(uri).toString();
-          forward(requestUrl, action, null, req, resp);
-        }
+        route(jitsiProvider, (HttpServletRequest) ctx.getRequest(), (HttpServletResponse) ctx.getResponse());
         ctx.complete();
       }
     });
+  }
+
+  /**
+   * Sends a request to the portal, to the local resources or to the Jitsi
+   * server, by its path.
+   *
+   * @param jitsiProvider the provider that holds the secret and the Jitsi url
+   * @param req the req
+   * @param resp the resp
+   */
+  void route(JitsiProvider jitsiProvider, HttpServletRequest req, HttpServletResponse resp) {
+    String uri = req.getRequestURI() + (req.getQueryString() != null ? "?" + req.getQueryString() : "");
+    uri = uri.substring(uri.indexOf("/jitsi") + 6);
+    Action action = GatewayPaths.actionFor(req.getRequestURI());
+    if (GatewayPaths.isPortalPath(req.getRequestURI())) {
+      String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
+      forward(requestUrl, action, jitsiProvider.getInternalAuthSecret(), req, resp);
+    } else if (req.getRequestURI().startsWith("/jitsi/resources")) {
+      // TODO: separate the Gateway from local resources, make two .wars
+      handleResourceRequest(uri, req, resp);
+    } else {
+      String requestUrl = new StringBuilder(jitsiProvider.getSettings().getUrl()).append(uri).toString();
+      forward(requestUrl, action, null, req, resp);
+    }
   }
 
   /**
