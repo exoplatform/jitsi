@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -31,9 +32,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Date;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import javax.ws.rs.core.CacheControl;
 import javax.ws.rs.core.Response;
@@ -54,6 +59,9 @@ import org.exoplatform.services.security.IdentityConstants;
 import org.exoplatform.webconferencing.CallState;
 import org.exoplatform.webconferencing.ContextInfo;
 import org.exoplatform.webconferencing.Utils;
+import org.exoplatform.webconferencing.CallInfo;
+import org.exoplatform.webconferencing.InvalidCallException;
+import org.exoplatform.webconferencing.UserInfo;
 import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.client.ErrorInfo;
 import org.exoplatform.webconferencing.dao.StorageException;
@@ -429,6 +437,145 @@ class JitsiContextResourceTest {
     Response response = withoutProvider.settings(requestWithToken(null));
     assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
     assertNoStore(response);
+  }
+
+  @Test
+  void aUserOnACallGetsItsTokenWithTheRecordingOwnerReadFromTheCall() throws Exception {
+    CallInfo call = privateCall("p_john-mary", "john", "mary");
+    when(webconferencing.isOnCall(call, "mary")).thenReturn(true);
+    UserInfo mary = new UserInfo("mary", "Mary", "Smith");
+    when(webconferencing.getUserInfo("mary")).thenReturn(mary);
+    signIn("mary");
+    Response response = resource.callToken(requestWithToken(null), "p_john-mary", "Mallory");
+    assertEquals(Status.OK.getStatusCode(), response.getStatus());
+    assertNoStore(response);
+    Claims claims = parseExternal(json(response).getString("token"));
+    assertEquals("call_access", claims.get("action"));
+    assertEquals("p_john-mary", claims.get("callId"));
+    assertEquals("Mary Smith", claims.get("name"));
+    Claims recording = parseExternal(json(response).getString("recordingToken"));
+    assertEquals("call_recording", recording.get("action"));
+    assertEquals("p_john-mary", recording.get("callId"));
+    assertEquals("john", recording.get("owner"));
+    assertEquals("user", recording.get("type"));
+    assertEquals("mary", recording.get("moderator"));
+    assertEquals(Set.of("john", "mary"), Set.copyOf((List<?>) recording.get("participants")));
+    for (Claims issued : List.of(claims, recording)) {
+      long lifetime = issued.getExpiration().getTime() - System.currentTimeMillis();
+      assertTrue(lifetime > 0 && lifetime <= TimeUnit.MINUTES.toMillis(10));
+    }
+  }
+
+  /**
+   * The token of a call travels in a request header, which servers limit to 8 KB
+   * with the whole request head by default: its size does not follow the number
+   * of participants.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theTokenOfACallFitsInAHeaderWhateverTheNumberOfParticipants() throws Exception {
+    CallInfo call = privateCall("g_all", "john", "mary");
+    Set<UserInfo> members = IntStream.range(0, 2000)
+                                     .mapToObj(i -> new UserInfo("member-number-" + i, "Member", "Number"))
+                                     .collect(Collectors.toSet());
+    when(call.getParticipants()).thenReturn(members);
+    when(webconferencing.isOnCall(call, "john")).thenReturn(true);
+    signIn("john");
+    JSONObject response = json(resource.callToken(requestWithToken(null), "g_all", null));
+    assertTrue(response.getString("token").length() < 1024, response.getString("token"));
+    assertEquals(2000, parseExternal(response.getString("recordingToken")).get("participants", List.class).size());
+  }
+
+  @Test
+  void aUserWhoIsNotOnACallGetsNoTokenOfIt() throws Exception {
+    CallInfo call = privateCall("p_john-mary", "john", "mary");
+    when(webconferencing.isOnCall(call, "mallory")).thenReturn(false);
+    signIn("mallory");
+    assertAccessDenied(resource.callToken(requestWithToken(null), "p_john-mary", null));
+    assertAccessDenied(resource.callToken(requestWithToken(null), "p_unknown", null));
+    assertAccessDenied(resource.callToken(requestWithToken(null), " ", null));
+    assertAccessDenied(resource.callToken(requestWithToken(null), null, null));
+  }
+
+  @Test
+  void aRequestWithoutSignedInUserGetsNoCallTokenWithoutTheTokenOfAGuest() throws Exception {
+    CallInfo call = privateCall("p_john-mary", "john", "mary");
+    when(webconferencing.isOnCall(eq(call), nullable(String.class))).thenReturn(true);
+    assertAccessDenied(resource.callToken(requestWithToken(null), "p_john-mary", "Mallory"));
+    assertAccessDenied(resource.callToken(requestWithToken(gatewayToken(INTERNAL_SECRET)), "p_john-mary", "Mallory"));
+    assertAccessDenied(resource.callToken(requestWithToken(guestToken(EXTERNAL_SECRET, 10, "guest-ann-lee-1")), "p_john-mary", "Mallory"));
+    assertAccessDenied(resource.callToken(requestWithToken(guestToken(INTERNAL_SECRET, -1, "guest-ann-lee-1")), "p_john-mary", "Mallory"));
+    assertAccessDenied(resource.callToken(requestWithToken(guestToken(INTERNAL_SECRET, 10, null)), "p_john-mary", "Mallory"));
+    signIn(IdentityConstants.ANONIM);
+    assertAccessDenied(resource.callToken(requestWithToken(null), "p_john-mary", "Mallory"));
+  }
+
+  @Test
+  void aGuestGetsTheTokenOfTheCallThatHoldsItMarkedAsAGuestAndWithoutARecordingOwner() throws Exception {
+    CallInfo call = privateCall("p_john-mary", "john", "mary");
+    CallInfo other = privateCall("p_bob-kim", "bob", "kim");
+    when(webconferencing.isOnCall(call, "guest-ann-lee-1")).thenReturn(true);
+    when(webconferencing.isOnCall(other, "guest-ann-lee-1")).thenReturn(false);
+    HttpServletRequest request = requestWithToken(guestToken(INTERNAL_SECRET, 10, "guest-ann-lee-1"));
+    Response response = resource.callToken(request, "p_john-mary", "Ann Lee");
+    assertEquals(Status.OK.getStatusCode(), response.getStatus());
+    Claims claims = parseExternal(json(response).getString("token"));
+    assertEquals("p_john-mary", claims.get("callId"));
+    assertEquals("Ann Lee (guest)", claims.get("name"));
+    assertFalse(json(response).has("recordingToken"));
+    assertEquals("(guest)", parseExternal(json(resource.callToken(request, "p_john-mary", null)).getString("token")).get("name"));
+    assertAccessDenied(resource.callToken(request, "p_bob-kim", "Ann Lee"));
+  }
+
+  @Test
+  void aCallTokenIsNotIssuedWhenTheCallCannotBeRead() throws Exception {
+    when(webconferencing.getCall("p_john-mary")).thenThrow(new InvalidCallException("unavailable"));
+    signIn("john");
+    assertServerError(resource.callToken(requestWithToken(null), "p_john-mary", null));
+  }
+
+  /**
+   * The upload link's token and the call token are signed with one secret: the
+   * upload refuses any token issued for an action, whatever its other claims.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theUploadAcceptsTheTokenOfAnUploadLinkOnly() throws Exception {
+    HttpServletRequest request = requestWithToken(null);
+    assertEquals(Status.BAD_REQUEST.getStatusCode(), resource.upload(request, uploadToken("call_access")).getStatus());
+    assertEquals(Status.BAD_REQUEST.getStatusCode(), resource.upload(request, uploadToken("call_recording")).getStatus());
+    assertEquals(Status.BAD_REQUEST.getStatusCode(), resource.upload(request, uploadToken("external_auth")).getStatus());
+    verify(webconferencing, never()).uploadFile(any(), any());
+    assertEquals(Status.OK.getStatusCode(), resource.upload(request, uploadToken(null)).getStatus());
+    verify(webconferencing).uploadFile(any(), eq(request));
+  }
+
+  private CallInfo privateCall(String callId, String ownerId, String otherId) throws Exception {
+    UserInfo owner = new UserInfo(ownerId, ownerId, ownerId);
+    CallInfo call = mock(CallInfo.class);
+    when(call.getOwner()).thenReturn(owner);
+    when(call.getParticipants()).thenReturn(Set.of(owner, new UserInfo(otherId, otherId, otherId)));
+    when(webconferencing.getCall(callId)).thenReturn(call);
+    return call;
+  }
+
+  private String uploadToken(String action) {
+    return Jwts.builder()
+               .setSubject("exo-webconf")
+               .claim("action", action)
+               .claim("callId", "p_john-mary")
+               .claim("owner", "john")
+               .claim("type", "user")
+               .claim("moderator", "john")
+               .claim("participants", List.of("john", "mary"))
+               .signWith(Keys.hmacShaKeyFor(EXTERNAL_SECRET.getBytes()))
+               .compact();
+  }
+
+  private Claims parseExternal(String token) {
+    return Jwts.parser().setSigningKey(Keys.hmacShaKeyFor(EXTERNAL_SECRET.getBytes())).build().parseClaimsJws(token).getBody();
   }
 
   private void assertAccessDenied(Response response) {
