@@ -488,6 +488,14 @@ class JitsiContextResourceTest {
   }
 
   @Test
+  void aCallWhoseIdIsNotInLowerCaseGetsNoToken() throws Exception {
+    CallInfo call = privateCall("p_john-Mary", "john", "mary");
+    when(webconferencing.isOnCall(call, "john")).thenReturn(true);
+    signIn("john");
+    assertAccessDenied(resource.callToken(requestWithToken(null), "p_john-Mary", null));
+  }
+
+  @Test
   void aUserWhoIsNotOnACallGetsNoTokenOfIt() throws Exception {
     CallInfo call = privateCall("p_john-mary", "john", "mary");
     when(webconferencing.isOnCall(call, "mallory")).thenReturn(false);

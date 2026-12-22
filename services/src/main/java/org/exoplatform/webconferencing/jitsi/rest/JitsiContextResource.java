@@ -5,6 +5,7 @@ import static org.exoplatform.webconferencing.Utils.getResourceMessages;
 
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -405,6 +406,11 @@ public class JitsiContextResource implements ResourceContainer {
       userId = claims == null ? null : claims.get(GUEST_ID_CLAIM, String.class);
     }
     if (isBlank(userId) || isBlank(callId)) {
+      return accessDenied();
+    }
+    // Jitsi compares the names of the rooms in lower case, and the call page
+    // creates its calls under lower case ids only
+    if (!callId.equals(callId.toLowerCase(Locale.ROOT))) {
       return accessDenied();
     }
     try {
