@@ -102,23 +102,34 @@ public class JitsiGateway extends AbstractHttpServlet {
     final AsyncContext ctx = httpRequest.startAsync();
     ctx.start(new Runnable() {
       public void run() {
-        HttpServletRequest req = (HttpServletRequest) ctx.getRequest();
-        HttpServletResponse resp = (HttpServletResponse) ctx.getResponse();
-        String uri = req.getRequestURI() + (req.getQueryString() != null ? "?" + req.getQueryString() : "");
-        uri = uri.substring(uri.indexOf("/jitsi") + 6);
-        if (req.getRequestURI().startsWith("/jitsi/portal/")) {
-          String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
-          forward(requestUrl, GatewayPaths.actionFor(req.getRequestURI()), jitsiProvider.getInternalAuthSecret(), req, resp);
-        } else if (req.getRequestURI().startsWith("/jitsi/resources")) {
-          // TODO: separate the Gateway from local resources, make two .wars
-          handleResourceRequest(uri, httpRequest, httpResponse);
-        } else {
-          String requestUrl = new StringBuilder(jitsiProvider.getSettings().getUrl()).append(uri).toString();
-          forward(requestUrl, Action.EXTERNAL_AUTH, jitsiProvider.getExternalAuthSecret(), req, resp);
-        }
+        route(jitsiProvider, (HttpServletRequest) ctx.getRequest(), (HttpServletResponse) ctx.getResponse());
         ctx.complete();
       }
     });
+  }
+
+  /**
+   * Sends a request to the portal, to the local resources or to the Jitsi
+   * server, by its path.
+   *
+   * @param jitsiProvider the provider that holds the secret and the Jitsi url
+   * @param req the req
+   * @param resp the resp
+   */
+  void route(JitsiProvider jitsiProvider, HttpServletRequest req, HttpServletResponse resp) {
+    String uri = req.getRequestURI() + (req.getQueryString() != null ? "?" + req.getQueryString() : "");
+    uri = uri.substring(uri.indexOf("/jitsi") + 6);
+    Action action = GatewayPaths.actionFor(req.getRequestURI());
+    if (GatewayPaths.isPortalPath(req.getRequestURI())) {
+      String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
+      forward(requestUrl, action, jitsiProvider.getInternalAuthSecret(), req, resp);
+    } else if (req.getRequestURI().startsWith("/jitsi/resources")) {
+      // TODO: separate the Gateway from local resources, make two .wars
+      handleResourceRequest(uri, req, resp);
+    } else {
+      String requestUrl = new StringBuilder(jitsiProvider.getSettings().getUrl()).append(uri).toString();
+      forward(requestUrl, action, null, req, resp);
+    }
   }
 
   /**
@@ -134,11 +145,12 @@ public class JitsiGateway extends AbstractHttpServlet {
    *
    * @param requestUrl the request url
    * @param action the action
-   * @param secret the secret
+   * @param secret the secret an {@link Action#INTERNAL_AUTH} request is signed
+   *          with, not read for any other
    * @param req the req
    * @param resp the resp
    */
-  private void forward(String requestUrl, Action action, String secret, HttpServletRequest req, HttpServletResponse resp) {
+  void forward(String requestUrl, Action action, String secret, HttpServletRequest req, HttpServletResponse resp) {
     HttpRequestBase request = null;
     if (req.getMethod().equals(HTTPMethods.GET)) {
       request = new HttpGet(requestUrl);
@@ -153,21 +165,26 @@ public class JitsiGateway extends AbstractHttpServlet {
     }
 
     // TODO: Use servlet forwarding for accessing internal resources. Solve the issue with filters (not invoked when forwarding)
-    if (action != Action.EXTERNAL_AUTH) {
+    if (action == Action.CALLER_AUTH) {
+      // The Jitsi server checks the token the caller holds; the gateway signs none for it
+      String callerToken = req.getHeader(EXTERNAL_AUTH_TOKEN_HEADER);
+      if (callerToken != null) {
+        request.setHeader(EXTERNAL_AUTH_TOKEN_HEADER, callerToken);
+      }
+    } else {
       // Pass cookies for internal requests
       String cookies = getCookiesAsString(req);
       if (cookies != null) {
         request.setHeader("Cookie", cookies);
       }
     }
-    if (action != Action.NO_AUTH) {
-      String authHeader = action == Action.INTERNAL_AUTH ? AUTH_TOKEN_HEADER : EXTERNAL_AUTH_TOKEN_HEADER;
+    if (action == Action.INTERNAL_AUTH) {
       String token = Jwts.builder()
                          .setSubject("exo-webconf")
                          .claim("action", action.toString().toLowerCase())
                          .signWith(Keys.hmacShaKeyFor(secret.getBytes()))
                          .compact();
-      request.setHeader(authHeader, token);
+      request.setHeader(AUTH_TOKEN_HEADER, token);
     }
     // XXX: working with invalid SSL
     SSLContextBuilder builder = new SSLContextBuilder();

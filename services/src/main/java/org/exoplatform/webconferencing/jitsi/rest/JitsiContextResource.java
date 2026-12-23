@@ -5,6 +5,8 @@ import static org.exoplatform.webconferencing.Utils.getResourceMessages;
 
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -29,6 +31,7 @@ import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
 import javax.ws.rs.core.UriInfo;
 
+import org.exoplatform.webconferencing.CallInfo;
 import org.exoplatform.webconferencing.CallProvider;
 import org.exoplatform.webconferencing.client.ErrorInfo;
 import org.gatein.portal.controller.resource.ResourceRequestHandler;
@@ -76,6 +79,18 @@ public class JitsiContextResource implements ResourceContainer {
 
   /** The claim that holds the id of the guest a guest token was issued for. */
   private static final String          GUEST_ID_CLAIM    = "gid";
+
+  /** The action of a token that opens one call on the Jitsi server. */
+  private static final String          CALL_ACCESS       = "call_access";
+
+  /** The action of a token that tells who a recording of one call belongs to. */
+  private static final String          CALL_RECORDING    = "call_recording";
+
+  /** The claim that tells what a token signed for the Jitsi server is for. */
+  private static final String          ACTION_CLAIM      = "action";
+
+  /** What the name a guest gave is followed by in a call. */
+  private static final String          GUEST_NAME_SUFFIX = " (guest)";
 
   /** The prefix of the id the call page gives a guest. */
   private static final String          GUEST_ID_PREFIX   = "guest-";
@@ -194,6 +209,10 @@ public class JitsiContextResource implements ResourceContainer {
                         .build()
                         .parseClaimsJws(token)
                         .getBody();
+      if (body.get(ACTION_CLAIM) != null) {
+        // Signed with the same secret for another use, such as a call token
+        throw new IllegalArgumentException("The token is not one of an upload link");
+      }
       owner = body.get("owner", String.class);
       type = body.get("type", String.class);
       moderator = body.get("moderator", String.class);
@@ -353,6 +372,87 @@ public class JitsiContextResource implements ResourceContainer {
   }
 
   /**
+   * Returns the token that opens one call on the Jitsi server: to a signed-in
+   * user who is on the call, or to the guest the service token of the request
+   * was issued for, once the call holds that guest. The token names the caller.
+   * A signed-in user who is on the call as more than a guest gets next to it a
+   * second token, which tells who a recording of the call belongs to: the owner
+   * and the participants read from the call, and as moderator the user who asks
+   * for the token. The call app keeps the last one it is given. The token holds
+   * every participant of the call, so it is sent in a request body: a large
+   * space's would not fit in a header. A guest, a platform user the call's
+   * invitation added included, records no call and gets the first token only.
+   *
+   * @param request the request
+   * @param callId the id of the call
+   * @param guestName the name a guest gave, not read for a signed-in user
+   * @return the response
+   */
+  @GET
+  @Path("/calltoken")
+  @Produces(MediaType.APPLICATION_JSON)
+  @Operation(
+      summary = "Read the token of a call",
+      method = "GET",
+      description = "Use this method to read the token, valid 10 minutes, that opens one call on the Jitsi server. A signed-in user gets it for a call they are on; a request with no signed-in user gets it with the service token of a guest the call holds. The response is private and not cached.")
+  @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Token object returned."),
+      @ApiResponse(responseCode = "403", description = "The call does not exist, its id is not in lower case or the caller is not on it. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "500", description = "The call could not be read. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
+  public Response callToken(@Context HttpServletRequest request,
+                            @QueryParam("callId") String callId,
+                            @QueryParam("guestName") String guestName) {
+    String userId = currentUserId();
+    boolean guest = userId == null;
+    if (guest) {
+      Claims claims = guestClaims(request);
+      userId = claims == null ? null : claims.get(GUEST_ID_CLAIM, String.class);
+    }
+    if (isBlank(userId) || isBlank(callId)) {
+      return accessDenied();
+    }
+    // Jitsi compares the names of the rooms in lower case. The Jitsi connector
+    // creates its calls under slugified ids, which are in lower case
+    if (!callId.equals(callId.toLowerCase(Locale.ROOT))) {
+      return accessDenied();
+    }
+    try {
+      CallInfo call = webconferencing.getCall(callId);
+      // One answer for a call that does not exist and a call the caller is not
+      // on, the 403 the other endpoints of this resource give
+      if (call == null || call.getOwner() == null || !webconferencing.isOnCall(call, userId)) {
+        return accessDenied();
+      }
+      String name = guest ? guestDisplayName(guestName) : displayName(userId);
+      JSONObject entity = new JSONObject().put("token", callJwt(CALL_ACCESS, callId, Map.of("name", name)));
+      if (!guest && webconferencing.isOnCallAsMember(call, userId)) {
+        entity.put("recordingToken",
+                   callJwt(CALL_RECORDING,
+                           callId,
+                           Map.of("owner",
+                                  call.getOwner().getId(),
+                                  "type",
+                                  call.getOwner().getType(),
+                                  "moderator",
+                                  userId,
+                                  "participants",
+                                  call.getParticipants().stream().map(UserInfo::getId).toList())));
+      }
+      return Response.ok()
+                     .entity(entity.toString())
+                     .type(MediaType.APPLICATION_JSON)
+                     .cacheControl(noStore())
+                     .build();
+    } catch (Exception e) {
+      LOG.warn("Cannot issue the token of call {}", callId, e);
+      return Response.serverError()
+                     .entity(ErrorInfo.serverError("Error reading the call"))
+                     .type(MediaType.APPLICATION_JSON)
+                     .cacheControl(noStore())
+                     .build();
+    }
+  }
+
+  /**
    * Content.
    *
    * @return the response
@@ -429,6 +529,28 @@ public class JitsiContextResource implements ResourceContainer {
       end--;
     }
     return guestId.substring(0, end) + "-" + UUID.randomUUID();
+  }
+
+  /**
+   * Signs a token of one call for the Jitsi server, valid 10 minutes.
+   */
+  private String callJwt(String action, String callId, Map<String, Object> claims) {
+    JwtBuilder token = Jwts.builder()
+                           .setSubject("exo-webconf")
+                           .claim(ACTION_CLAIM, action)
+                           .claim("callId", callId)
+                           .setExpiration(new Date(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)));
+    claims.forEach(token::claim);
+    return token.signWith(Keys.hmacShaKeyFor(provider.getExternalAuthSecret().getBytes())).compact();
+  }
+
+  private String displayName(String userId) throws IdentityStateException {
+    UserInfo user = webconferencing.getUserInfo(userId);
+    return user == null ? userId : user.getFirstName() + " " + user.getLastName();
+  }
+
+  private static String guestDisplayName(String guestName) {
+    return ((guestName == null ? "" : guestName.trim()) + GUEST_NAME_SUFFIX).trim();
   }
 
   /**

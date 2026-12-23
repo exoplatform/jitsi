@@ -73,8 +73,25 @@ class GatewayPathsTest {
     assertEquals(Action.NO_AUTH, GatewayPaths.actionFor("/jitsi/portal/rest/jitsi/upload"));
     assertEquals(Action.NO_AUTH, GatewayPaths.actionFor("/jitsi/portal/rest/jitsi/token/"));
     assertEquals(Action.NO_AUTH, GatewayPaths.actionFor("/jitsi/portal/rest/jitsi/token/../settings"));
-    assertEquals(Action.NO_AUTH, GatewayPaths.actionFor(""));
-    assertEquals(Action.NO_AUTH, GatewayPaths.actionFor(null));
+  }
+
+  @Test
+  void aRequestForTheJitsiServerIsForwardedWithTheTokenOfTheCallerOnly() {
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor("/jitsi/api/v1/calls/p_john-mary/token"));
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor("/jitsi/api/v1/calls/p_john-mary"));
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor("/jitsi/api/v1/calls/p_john-mary/uploadLink"));
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor("/jitsi/meet/p_john-mary"));
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor("/jitsi/meet/../api/v1/calls/p_john-mary/uploadLink"));
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor(""));
+    assertEquals(Action.CALLER_AUTH, GatewayPaths.actionFor(null));
+  }
+
+  @Test
+  void onlyAPathUnderThePortalGoesToThePortal() {
+    assertTrue(GatewayPaths.isPortalPath("/jitsi/portal/rest/jitsi/userinfo"));
+    assertFalse(GatewayPaths.isPortalPath("/jitsi/portal"));
+    assertFalse(GatewayPaths.isPortalPath("/jitsi/api/v1/calls/p_john-mary"));
+    assertFalse(GatewayPaths.isPortalPath(null));
   }
 
 }
