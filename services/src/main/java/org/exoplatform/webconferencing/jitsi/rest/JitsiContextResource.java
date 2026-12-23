@@ -375,11 +375,13 @@ public class JitsiContextResource implements ResourceContainer {
    * Returns the token that opens one call on the Jitsi server: to a signed-in
    * user who is on the call, or to the guest the service token of the request
    * was issued for, once the call holds that guest. The token names the caller.
-   * A signed-in user gets next to it a second token, which tells who a recording
-   * of the call belongs to, read from the call and never from the request. It
-   * holds every participant of the call, so it is sent in a request body: a
-   * large space's would not fit in a header. A guest records no call and gets
-   * the first token only.
+   * A signed-in user who is on the call as more than a guest gets next to it a
+   * second token, which tells who a recording of the call belongs to: the owner
+   * and the participants read from the call, and as moderator the user who asks
+   * for the token. The call app keeps the last one it is given. The token holds
+   * every participant of the call, so it is sent in a request body: a large
+   * space's would not fit in a header. A guest, a platform user the call's
+   * invitation added included, records no call and gets the first token only.
    *
    * @param request the request
    * @param callId the id of the call
@@ -415,12 +417,14 @@ public class JitsiContextResource implements ResourceContainer {
     }
     try {
       CallInfo call = webconferencing.getCall(callId);
+      // One answer for a call that does not exist and a call the caller is not
+      // on, the 403 the other endpoints of this resource give
       if (call == null || call.getOwner() == null || !webconferencing.isOnCall(call, userId)) {
         return accessDenied();
       }
       String name = guest ? guestDisplayName(guestName) : displayName(userId);
       JSONObject entity = new JSONObject().put("token", callJwt(CALL_ACCESS, callId, Map.of("name", name)));
-      if (!guest) {
+      if (!guest && webconferencing.isOnCallAsMember(call, userId)) {
         entity.put("recordingToken",
                    callJwt(CALL_RECORDING,
                            callId,

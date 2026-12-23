@@ -443,6 +443,7 @@ class JitsiContextResourceTest {
   void aUserOnACallGetsItsTokenWithTheRecordingOwnerReadFromTheCall() throws Exception {
     CallInfo call = privateCall("p_john-mary", "john", "mary");
     when(webconferencing.isOnCall(call, "mary")).thenReturn(true);
+    when(webconferencing.isOnCallAsMember(call, "mary")).thenReturn(true);
     UserInfo mary = new UserInfo("mary", "Mary", "Smith");
     when(webconferencing.getUserInfo("mary")).thenReturn(mary);
     signIn("mary");
@@ -467,6 +468,24 @@ class JitsiContextResourceTest {
   }
 
   /**
+   * A platform user the call's invitation added is read back with the call as a
+   * user: only the web conferencing service tells them from a member.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aSignedInUserOnTheCallAsAGuestGetsNoRecordingToken() throws Exception {
+    CallInfo call = privateCall("p_john-mary", "john", "ann");
+    when(webconferencing.isOnCall(call, "ann")).thenReturn(true);
+    when(webconferencing.isOnCallAsMember(call, "ann")).thenReturn(false);
+    signIn("ann");
+    Response response = resource.callToken(requestWithToken(null), "p_john-mary", null);
+    assertEquals(Status.OK.getStatusCode(), response.getStatus());
+    assertEquals("p_john-mary", parseExternal(json(response).getString("token")).get("callId"));
+    assertFalse(json(response).has("recordingToken"));
+  }
+
+  /**
    * The token of a call travels in a request header, which servers limit to 8 KB
    * with the whole request head by default: its size does not follow the number
    * of participants.
@@ -481,6 +500,7 @@ class JitsiContextResourceTest {
                                      .collect(Collectors.toSet());
     when(call.getParticipants()).thenReturn(members);
     when(webconferencing.isOnCall(call, "john")).thenReturn(true);
+    when(webconferencing.isOnCallAsMember(call, "john")).thenReturn(true);
     signIn("john");
     JSONObject response = json(resource.callToken(requestWithToken(null), "g_all", null));
     assertTrue(response.getString("token").length() < 1024, response.getString("token"));
