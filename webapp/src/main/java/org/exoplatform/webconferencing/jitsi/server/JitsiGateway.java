@@ -112,7 +112,10 @@ public class JitsiGateway extends AbstractHttpServlet {
    * Sends a request to the portal, to the local resources or to the Jitsi
    * server, by its path.
    *
-   * @param jitsiProvider the provider that holds the secret and the Jitsi url
+   * @param jitsiProvider the provider that holds the secret and the Jitsi url,
+   *          <code>null</code> when the connector is not registered: only the
+   *          local resources are served then. A meeting page is
+   *          answered as unavailable while the provider has no internal secret
    * @param req the req
    * @param resp the resp
    */
@@ -120,12 +123,19 @@ public class JitsiGateway extends AbstractHttpServlet {
     String uri = req.getRequestURI() + (req.getQueryString() != null ? "?" + req.getQueryString() : "");
     uri = uri.substring(uri.indexOf("/jitsi") + 6);
     Action action = GatewayPaths.actionFor(req.getRequestURI());
-    if (GatewayPaths.isPortalPath(req.getRequestURI())) {
-      String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
-      forward(requestUrl, action, jitsiProvider.getInternalAuthSecret(), req, resp);
-    } else if (req.getRequestURI().startsWith("/jitsi/resources")) {
+    boolean portalPath = GatewayPaths.isPortalPath(req.getRequestURI());
+    if (!portalPath && req.getRequestURI().startsWith("/jitsi/resources")) {
       // TODO: separate the Gateway from local resources, make two .wars
       handleResourceRequest(uri, req, resp);
+    } else if (jitsiProvider == null
+        || (req.getRequestURI().startsWith("/jitsi/meet/") && jitsiProvider.getInternalAuthSecret() == null)) {
+      // A meeting page asks the portal for its user by a request signed with
+      // the internal secret
+      unavailable(req, resp);
+    } else if (portalPath) {
+      String requestUrl = new StringBuilder(getPlatformUrl(req)).append(uri).toString();
+      String secret = action == Action.INTERNAL_AUTH ? jitsiProvider.getInternalAuthSecret() : null;
+      forward(requestUrl, action, secret, req, resp);
     } else {
       String requestUrl = new StringBuilder(jitsiProvider.getSettings().getUrl()).append(uri).toString();
       forward(requestUrl, action, null, req, resp);
@@ -146,11 +156,16 @@ public class JitsiGateway extends AbstractHttpServlet {
    * @param requestUrl the request url
    * @param action the action
    * @param secret the secret an {@link Action#INTERNAL_AUTH} request is signed
-   *          with, not read for any other
+   *          with, not read for any other; such a request is not forwarded when
+   *          it is <code>null</code>
    * @param req the req
    * @param resp the resp
    */
   void forward(String requestUrl, Action action, String secret, HttpServletRequest req, HttpServletResponse resp) {
+    if (action == Action.INTERNAL_AUTH && secret == null) {
+      unavailable(req, resp);
+      return;
+    }
     HttpRequestBase request = null;
     if (req.getMethod().equals(HTTPMethods.GET)) {
       request = new HttpGet(requestUrl);
@@ -247,6 +262,22 @@ public class JitsiGateway extends AbstractHttpServlet {
       } catch (IOException ex) {
         LOG.error("Cannot write response", ex.getMessage());
       }
+    }
+  }
+
+  /**
+   * Answers that Jitsi calls are not available: the error page for a meeting
+   * page, a 503 for any other request.
+   */
+  private void unavailable(HttpServletRequest req, HttpServletResponse resp) {
+    try {
+      if (req.getRequestURI().startsWith("/jitsi/meet/")) {
+        resp.sendRedirect("/jitsi/resources/pages/error.html");
+      } else {
+        resp.sendError(HttpStatus.SC_SERVICE_UNAVAILABLE, "Jitsi calls are not available");
+      }
+    } catch (IOException e) {
+      LOG.warn("Cannot write response", e);
     }
   }
 

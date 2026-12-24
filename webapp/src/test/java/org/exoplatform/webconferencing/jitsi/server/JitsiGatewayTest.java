@@ -189,6 +189,59 @@ class JitsiGatewayTest {
     verify(response).sendError(eq(404), anyString());
   }
 
+  @Test
+  void withoutTheConnectorOnlyTheLocalResourcesAreServed() throws Exception {
+    for (String uri : new String[] { "/jitsi/portal/rest/jitsi/userinfo", "/jitsi/api/v1/calls/call-1/token" }) {
+      HttpServletResponse response = route(null, uri);
+      verify(response).sendError(eq(503), anyString());
+    }
+    HttpServletResponse meeting = route(null, "/jitsi/meet/g_space");
+    verify(meeting).sendRedirect("/jitsi/resources/pages/error.html");
+    HttpServletResponse resource = route(null, "/jitsi/resources/pages/none.html");
+    verify(resource).sendError(eq(404), anyString());
+    assertNull(received);
+  }
+
+  @Test
+  void aMeetingPageIsForwardedOnceTheInternalSecretIsReady() throws Exception {
+    JitsiProvider.JitsiSettings settings = mock(JitsiProvider.JitsiSettings.class);
+    when(settings.getUrl()).thenReturn("http://" + address() + "/jitsi-server");
+    JitsiProvider provider = mock(JitsiProvider.class);
+    when(provider.getSettings()).thenReturn(settings);
+
+    HttpServletResponse response = route(provider, "/jitsi/meet/g_space");
+    verify(response).sendRedirect("/jitsi/resources/pages/error.html");
+    assertNull(received);
+
+    when(provider.getInternalAuthSecret()).thenReturn(SECRET);
+    route(provider, "/jitsi/meet/g_space");
+    assertEquals("/jitsi-server/meet/g_space", receivedPath);
+  }
+
+  @Test
+  void aRequestToSignIsNotForwardedWithoutTheInternalSecret() throws Exception {
+    HttpServletRequest request = request(null);
+    when(request.getRequestURI()).thenReturn("/jitsi/portal/rest/jitsi/userinfo");
+    HttpServletResponse response = mock(HttpServletResponse.class);
+
+    new JitsiGateway().forward(serverUrl(), Action.INTERNAL_AUTH, null, request, response);
+
+    verify(response).sendError(eq(503), anyString());
+    assertNull(received);
+  }
+
+  private HttpServletResponse route(JitsiProvider provider, String uri) {
+    HttpServletRequest request = request(null);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    when(request.getRequestURI()).thenReturn(uri);
+    when(request.getServletContext()).thenReturn(mock(ServletContext.class));
+    when(request.getScheme()).thenReturn("http");
+    when(request.getServerName()).thenReturn(server.getAddress().getHostString());
+    when(request.getServerPort()).thenReturn(server.getAddress().getPort());
+    new JitsiGateway().route(provider, request, response);
+    return response;
+  }
+
   private void get(String uri, String callerToken) throws Exception {
     get(uri, callerToken, mock(ServletContext.class));
   }

@@ -17,12 +17,15 @@
 package org.exoplatform.webconferencing.jitsi.rest.filter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
@@ -48,8 +51,11 @@ import org.exoplatform.webconferencing.jitsi.rest.JitsiContextResource;
 import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 
 /**
  * The service token and the kind of authentication a request carries stay with
@@ -71,10 +77,14 @@ class WebconferencingSessionFilterTest {
 
   private JitsiContextResource          resource;
 
+  private WebConferencingService        webconferencing;
+
+  private JitsiProvider                 provider;
+
   @BeforeEach
   void setUp() throws Exception {
-    WebConferencingService webconferencing = mock(WebConferencingService.class);
-    JitsiProvider provider = mock(JitsiProvider.class);
+    webconferencing = mock(WebConferencingService.class);
+    provider = mock(JitsiProvider.class);
     when(provider.getInternalAuthSecret()).thenReturn(INTERNAL_SECRET);
     when(provider.getExternalAuthSecret()).thenReturn(EXTERNAL_SECRET);
     when(webconferencing.getProvider(JitsiProvider.TYPE)).thenReturn(provider);
@@ -123,6 +133,51 @@ class WebconferencingSessionFilterTest {
     assertEquals("internal_auth", internal.getAttribute("auth_type"));
     assertEquals("external_auth", external.getAttribute("auth_type"));
     assertNull(contextAttributes.get("auth_type"));
+  }
+
+  @Test
+  void aTokenIsNotAcceptedWhenTheConnectorIsNotRegistered() {
+    when(webconferencing.getProvider(JitsiProvider.TYPE)).thenReturn(null);
+    assertFalse(filter.checkAuthToken(request(serviceToken("internal_auth", INTERNAL_SECRET, null))));
+  }
+
+  @Test
+  void aTokenOfTheInternalSecretIsNotAcceptedWithoutThatSecret() {
+    when(provider.getInternalAuthSecret()).thenReturn(null);
+    assertFalse(filter.checkAuthToken(request(serviceToken("internal_auth", INTERNAL_SECRET, null))));
+    assertTrue(filter.checkAuthToken(request(serviceToken("external_auth", EXTERNAL_SECRET, null))));
+  }
+
+  @Test
+  void aSessionCookieIsNoValidSessionWhenThereIsNoSecretKey() throws Exception {
+    ConversationState.setCurrent(null);
+    HttpServletRequest request = request(serviceToken("internal_auth", INTERNAL_SECRET, null));
+    when(request.getRequestURI()).thenReturn("/portal/rest/jitsi/userinfo");
+    String sessionToken = Jwts.builder()
+                              .claim("username", "john")
+                              .signWith(Keys.hmacShaKeyFor(INTERNAL_SECRET.getBytes()))
+                              .compact();
+    when(request.getCookies()).thenReturn(new Cookie[] { new Cookie(WebConferencingService.SESSION_TOKEN_COOKIE, sessionToken) });
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    FilterChain chain = mock(FilterChain.class);
+
+    filter.doFilter(request, response, chain);
+
+    verify(chain).doFilter(request, response);
+    assertNull(ConversationState.getCurrent());
+  }
+
+  @Test
+  void theSecretKeyIsNotReadForARequestWithoutTheSessionCookie() throws Exception {
+    HttpServletRequest request = request(serviceToken("internal_auth", INTERNAL_SECRET, null));
+    when(request.getRequestURI()).thenReturn("/portal/rest/jitsi/userinfo");
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    FilterChain chain = mock(FilterChain.class);
+
+    filter.doFilter(request, response, chain);
+
+    verify(chain).doFilter(request, response);
+    verify(webconferencing, never()).getSecretKey();
   }
 
   /** A request whose attributes are its own, in the context all the requests share. */
