@@ -32,9 +32,12 @@
     <css-priority>1</css-priority>
   </portlet-skin>
 
+  <!--
+    Loaded by its name, SHARED/transliteration: by webconferencing-jitsi.js, for the calls whose name holds
+    other characters than the plain Latin ones, and by the call page of the Jitsi call application
+  -->
   <module>
     <name>transliteration</name>
-    <load-group>webConferencingJitsiGRP</load-group>
     <script>
       <minify>false</minify>
       <path>/js/transliteration.min.js</path>
@@ -65,9 +68,6 @@
     <depends>
       <module>webConferencing_jitsiMeet</module>
       <as>callButton</as>
-    </depends>
-    <depends>
-      <module>transliteration</module>
     </depends>
     <depends>
       <module>uuid</module>
