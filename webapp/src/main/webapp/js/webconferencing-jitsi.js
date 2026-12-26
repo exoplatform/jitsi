@@ -101,9 +101,11 @@
        */
       var getCallMembers = function(currentUser, target) {
         var callMembers = [];
-        if (target.group) {
-          // If target is a group: go through its members (this will
-          // work for both space and chat room)
+        if (target.type === "space") {
+          // The server reads a space's members itself when the call starts
+          callMembers.push(currentUser);
+        } else if (target.group) {
+          // If target is a group: go through its members (chat room)
           for (var uname in target.members) {
             if (target.members.hasOwnProperty(uname)) {
               var u = target.members[uname];
@@ -198,7 +200,7 @@
        * later failure closes the call window and is shown by the connector.
        */
       this.startCall = function(context) {
-        return Promise.resolve(context.details()).then(target => {
+        return Promise.resolve(context.details({members: false})).then(target => {
           const callId = getCallId(context, target);
           if (!webConferencing.showCallWindow("", callWindowName(callId))) {
             throw new Error("Call window blocked: " + callId);
@@ -460,7 +462,10 @@
        * resolved (done) will provide an object with call information. In
        * general it is a serialized to JSON Java class, extended from
        * IdentityInfo - consult related classes for full set of available bean
-       * fields.
+       * fields. For a space, details({members: false}) provides the space
+       * without its members, which is all this connector needs; a Web
+       * Conferencing which does not know the option ignores it and provides
+       * every member.
        * 
        * This method returns a promise. When it resolved (done) it should
        * offer a Vue object of a button(s) container. When rejected
@@ -471,7 +476,7 @@
       this.callButton = function(context, buttonType) {
         var button = $.Deferred();
         if (settings && context && context.currentUser) {
-          context.details().then(target => {
+          context.details({members: false}).then(target => {
             if (!buttonType || buttonType === "vue") {
               const callId = getCallId(context, target);
               const callSettings = {};
