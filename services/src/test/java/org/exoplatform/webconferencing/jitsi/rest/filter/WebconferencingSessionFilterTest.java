@@ -37,6 +37,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import org.exoplatform.commons.api.settings.SettingService;
 import org.exoplatform.services.organization.OrganizationService;
 import org.exoplatform.services.security.ConversationState;
 import org.exoplatform.services.security.Identity;
@@ -83,7 +84,11 @@ class WebconferencingSessionFilterTest {
     Field field = WebconferencingSessionFilter.class.getDeclaredField("webconferencing");
     field.setAccessible(true);
     field.set(filter, webconferencing);
-    resource = new JitsiContextResource(webconferencing, null, null, mock(OrganizationService.class));
+    resource = new JitsiContextResource(webconferencing,
+                                        null,
+                                        null,
+                                        mock(OrganizationService.class),
+                                        mock(SettingService.class));
     servletContext = mock(ServletContext.class);
     doAnswer(invocation -> contextAttributes.put(invocation.getArgument(0), invocation.getArgument(1)))
         .when(servletContext)

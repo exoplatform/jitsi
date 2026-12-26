@@ -37,6 +37,7 @@ import org.exoplatform.webconferencing.client.ErrorInfo;
 import org.gatein.portal.controller.resource.ResourceRequestHandler;
 import org.json.JSONObject;
 
+import org.exoplatform.commons.api.settings.SettingService;
 import org.exoplatform.services.jcr.RepositoryService;
 import org.exoplatform.services.jcr.ext.app.SessionProviderService;
 import org.exoplatform.services.log.ExoLogger;
@@ -53,6 +54,7 @@ import org.exoplatform.webconferencing.UploadFileInfo;
 import org.exoplatform.webconferencing.UserInfo;
 import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
+import org.exoplatform.webconferencing.jitsi.storage.RecordingOwnerStorage;
 
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtBuilder;
@@ -89,6 +91,9 @@ public class JitsiContextResource implements ResourceContainer {
   /** The claim that tells what a token signed for the Jitsi server is for. */
   private static final String          ACTION_CLAIM      = "action";
 
+  /** The action of the token of an upload link, which holds the call id only. */
+  private static final String          RECORDING_UPLOAD  = "recording_upload";
+
   /** What the name a guest gave is followed by in a call. */
   private static final String          GUEST_NAME_SUFFIX = " (guest)";
 
@@ -113,6 +118,9 @@ public class JitsiContextResource implements ResourceContainer {
   /** The organization service. */
   private final OrganizationService    organization;
 
+  /** Who the recordings of the calls belong to. */
+  private final RecordingOwnerStorage  recordingOwners;
+
   /**
    * Instantiates a new jitsi context resource.
    *
@@ -120,13 +128,17 @@ public class JitsiContextResource implements ResourceContainer {
    * @param repositoryService the repository service
    * @param sessionProviders the session providers
    * @param organization the organization service
+   * @param settingService the settings service, where who the recordings belong
+   *          to is kept
    */
   public JitsiContextResource(WebConferencingService webconferencing,
                               RepositoryService repositoryService,
                               SessionProviderService sessionProviders,
-                              OrganizationService organization) {
+                              OrganizationService organization,
+                              SettingService settingService) {
     this.webconferencing = webconferencing;
     this.organization = organization;
+    this.recordingOwners = new RecordingOwnerStorage(settingService);
     this.provider = (JitsiProvider) webconferencing.getProvider(JitsiProvider.TYPE);
   }
 
@@ -188,9 +200,14 @@ public class JitsiContextResource implements ResourceContainer {
   }
 
   /**
-   * Upload recordings.
+   * Saves the recording of a call in the platform. The token of the upload link
+   * is signed with the external secret. One that has the action
+   * {@code recording_upload} holds the call id only: who the recording belongs
+   * to is read from what the platform kept when a member of the call became its
+   * moderator ({@link #saveRecordingOwner(String)}). One with no action holds
+   * who the recording belongs to itself, as a call app that keeps it signs it.
    *
-   * @param request the request
+   * @param request the request, which holds the recording
    * @param token the token
    * @return the response
    */
@@ -198,6 +215,7 @@ public class JitsiContextResource implements ResourceContainer {
   @Path("/upload")
   @Consumes(MediaType.MULTIPART_FORM_DATA)
   public Response upload(@Context HttpServletRequest request, @QueryParam("token") String token) {
+    Object action = null;
     String callId = null;
     String owner = null;
     String type = null;
@@ -209,33 +227,31 @@ public class JitsiContextResource implements ResourceContainer {
                         .build()
                         .parseClaimsJws(token)
                         .getBody();
-      if (body.get(ACTION_CLAIM) != null) {
+      action = body.get(ACTION_CLAIM);
+      if (action != null && !RECORDING_UPLOAD.equals(action)) {
         // Signed with the same secret for another use, such as a call token
         throw new IllegalArgumentException("The token is not one of an upload link");
       }
-      owner = body.get("owner", String.class);
-      type = body.get("type", String.class);
-      moderator = body.get("moderator", String.class);
       callId = body.get("callId", String.class);
-      participants = (List<String>) body.get("participants", List.class);
+      if (action == null) {
+        owner = body.get("owner", String.class);
+        type = body.get("type", String.class);
+        moderator = body.get("moderator", String.class);
+        participants = (List<String>) body.get("participants", List.class);
+      }
     } catch (Exception e) {
-      LOG.error("Cannot parse JWT token for uploading recording", e.getMessage());
+      LOG.error("Cannot parse JWT token for uploading recording: {}", e.getMessage());
       return Response.status(Status.BAD_REQUEST).entity("{\"error\":\"JWT token is invalid\"}").build();
+    }
+    if (action != null) {
+      return uploadKept(request, callId);
     }
     if (callId == null || owner == null || type == null || moderator == null) {
       return Response.status(Status.BAD_REQUEST)
                      .entity("{\"error\":\"JWT token should contain owner, type, moderator\"}")
                      .build();
     }
-
-    try {
-      UploadFileInfo uploadFileInfo = new UploadFileInfo(callId, owner, type, moderator, participants);
-      webconferencing.uploadFile(uploadFileInfo, request);
-      return Response.ok().build();
-    } catch (RepositoryException | UploadFileException e) {
-      LOG.error("Cannot upload recording for " + owner, e);
-      return Response.serverError().entity("{\"error\":\"Cannot upload recording for " + owner + "\"}").build();
-    }
+    return saveRecording(request, new UploadFileInfo(callId, owner, type, moderator, participants));
   }
 
   /**
@@ -378,10 +394,12 @@ public class JitsiContextResource implements ResourceContainer {
    * A signed-in user who is on the call as more than a guest gets next to it a
    * second token, which tells who a recording of the call belongs to: the owner
    * and the participants read from the call, and as moderator the user who asks
-   * for the token. The call app keeps the last one it is given. The token holds
-   * every participant of the call, so it is sent in a request body: a large
-   * space's would not fit in a header. A guest, a platform user the call's
-   * invitation added included, records no call and gets the first token only.
+   * for the token. A call app that keeps who the recording belongs to keeps the
+   * last one it is given; a call app that leaves it to the platform does not
+   * need it ({@link #saveRecordingOwner(String)}). The token holds every
+   * participant of the call, so it is sent in a request body: a large space's
+   * would not fit in a header. A guest, a platform user the call's invitation
+   * added included, records no call and gets the first token only.
    *
    * @param request the request
    * @param callId the id of the call
@@ -435,7 +453,7 @@ public class JitsiContextResource implements ResourceContainer {
                                   "moderator",
                                   userId,
                                   "participants",
-                                  call.getParticipants().stream().map(UserInfo::getId).toList())));
+                                  participantIds(call))));
       }
       return Response.ok()
                      .entity(entity.toString())
@@ -453,6 +471,56 @@ public class JitsiContextResource implements ResourceContainer {
   }
 
   /**
+   * Keeps who a recording of one call belongs to, so that the upload of the
+   * recording reads it: the owner, its type and the participants of the stored
+   * call, and as moderator the signed-in user. The request holds the call id
+   * only. The call app asks for it when a member of the call becomes the
+   * moderator of its room; the last one to ask is the moderator that is kept. It
+   * is kept apart from the call, a one-to-one call being removed from the
+   * platform when it ends: it can be read for
+   * {@link RecordingOwnerStorage#LIFETIME} after it is last saved, and is
+   * removed by a later save.
+   *
+   * @param callId the id of the call
+   * @return the response
+   */
+  @POST
+  @Path("/recordingowner")
+  @Produces(MediaType.APPLICATION_JSON)
+  @Operation(
+      summary = "Keep who a recording of a call belongs to",
+      method = "POST",
+      description = "Use this method to keep who a recording of a call belongs to, when the signed-in user becomes the moderator of the call. The owner and the participants are read from the call, and the signed-in user is its moderator. What is kept can be read for 24 hours after it is last saved, and is removed by a later save. The response is private and not cached.")
+  @ApiResponses(value = { @ApiResponse(responseCode = "204", description = "Request fulfilled."),
+      @ApiResponse(responseCode = "403", description = "No user is signed in, the call does not exist, its id is not in lower case or the user is not on it as more than a guest. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "500", description = "The call could not be read or the data kept. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
+  public Response saveRecordingOwner(@QueryParam("callId") String callId) {
+    String userId = currentUserId();
+    if (userId == null || isBlank(callId) || !callId.equals(callId.toLowerCase(Locale.ROOT))) {
+      return accessDenied();
+    }
+    try {
+      CallInfo call = webconferencing.getCall(callId);
+      if (call == null || call.getOwner() == null || !webconferencing.isOnCallAsMember(call, userId)) {
+        return accessDenied();
+      }
+      recordingOwners.save(new UploadFileInfo(callId,
+                                              call.getOwner().getId(),
+                                              call.getOwner().getType(),
+                                              userId,
+                                              participantIds(call)));
+      return Response.noContent().cacheControl(noStore()).build();
+    } catch (Exception e) {
+      LOG.warn("Cannot keep who a recording of call {} belongs to", callId, e);
+      return Response.serverError()
+                     .entity(ErrorInfo.serverError("Error keeping the owner of the recording"))
+                     .type(MediaType.APPLICATION_JSON)
+                     .cacheControl(noStore())
+                     .build();
+    }
+  }
+
+  /**
    * Content.
    *
    * @return the response
@@ -461,6 +529,38 @@ public class JitsiContextResource implements ResourceContainer {
   @Path("/resources/version")
   public Response resourcesVersion() {
     return Response.status(Status.OK).entity(ResourceRequestHandler.VERSION).build();
+  }
+
+  private Response uploadKept(HttpServletRequest request, String callId) {
+    UploadFileInfo uploadFileInfo;
+    try {
+      uploadFileInfo = callId == null ? null : recordingOwners.find(callId);
+    } catch (Exception e) {
+      LOG.error("Cannot read who the recording of call " + callId + " belongs to", e);
+      return Response.serverError().entity("{\"error\":\"Cannot read the owner of the recording\"}").build();
+    }
+    if (uploadFileInfo == null) {
+      LOG.warn("Nothing is kept of who the recording of call {} belongs to: the recording is not saved", callId);
+      return Response.status(Status.BAD_REQUEST)
+                     .entity("{\"error\":\"No owner is kept for the recording of this call\"}")
+                     .build();
+    }
+    return saveRecording(request, uploadFileInfo);
+  }
+
+  private Response saveRecording(HttpServletRequest request, UploadFileInfo uploadFileInfo) {
+    String owner = uploadFileInfo.getIdentity();
+    try {
+      webconferencing.uploadFile(uploadFileInfo, request);
+      return Response.ok().build();
+    } catch (RepositoryException | UploadFileException e) {
+      LOG.error("Cannot upload recording for " + owner, e);
+      return Response.serverError().entity("{\"error\":\"Cannot upload recording for " + owner + "\"}").build();
+    }
+  }
+
+  private static List<String> participantIds(CallInfo call) {
+    return call.getParticipants().stream().map(UserInfo::getId).toList();
   }
 
   private static CacheControl noStore() {
