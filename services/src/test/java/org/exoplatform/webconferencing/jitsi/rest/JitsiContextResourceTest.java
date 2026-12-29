@@ -676,23 +676,25 @@ class JitsiContextResourceTest {
     when(webconferencing.isOnCallAsMember(call, "ann")).thenReturn(false);
     when(webconferencing.isOnCallAsMember(any(), isNull())).thenReturn(true);
     // No user signed in, then an anonymous one
-    assertAccessDenied(resource.saveRecordingOwner("p_john-mary"));
+    assertRefused(Status.UNAUTHORIZED, ErrorInfo.CODE_ACCESS_ERROR, resource.saveRecordingOwner("p_john-mary"));
     signIn(IdentityConstants.ANONIM);
-    assertAccessDenied(resource.saveRecordingOwner("p_john-mary"));
-    // Not on the call, or on it as a guest only
+    assertRefused(Status.UNAUTHORIZED, ErrorInfo.CODE_ACCESS_ERROR, resource.saveRecordingOwner("p_john-mary"));
+    // Not on the call: the same answer as for a call that does not exist
     signIn("mallory");
-    assertAccessDenied(resource.saveRecordingOwner("p_john-mary"));
+    assertCallNotFound(resource.saveRecordingOwner("p_john-mary"));
+    // On the call as a guest only
     signIn("ann");
     assertAccessDenied(resource.saveRecordingOwner("p_john-mary"));
     // A call that does not exist
     signIn("john");
     when(webconferencing.isOnCallAsMember(nullable(CallInfo.class), eq("john"))).thenReturn(true);
-    assertAccessDenied(resource.saveRecordingOwner("p_unknown"));
+    assertCallNotFound(resource.saveRecordingOwner("p_unknown"));
     // A call with no owner to keep
     when(memberCall("p_john-ann", "john").getOwner()).thenReturn(null);
-    assertAccessDenied(resource.saveRecordingOwner("p_john-ann"));
-    assertAccessDenied(resource.saveRecordingOwner(" "));
-    assertAccessDenied(resource.saveRecordingOwner(null));
+    assertCallNotFound(resource.saveRecordingOwner("p_john-ann"));
+    // No call id
+    assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner(" "));
+    assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner(null));
     assertTrue(settings.isEmpty(), settings.toString());
     verify(settingService, never()).set(any(), any(), anyString(), any());
   }
@@ -701,7 +703,7 @@ class JitsiContextResourceTest {
   void nothingIsKeptForACallWhoseIdIsNotInLowerCase() throws Exception {
     memberCall("p_john-Mary", "john");
     signIn("john");
-    assertAccessDenied(resource.saveRecordingOwner("p_john-Mary"));
+    assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner("p_john-Mary"));
     assertTrue(settings.isEmpty(), settings.toString());
   }
 
@@ -947,9 +949,17 @@ class JitsiContextResourceTest {
   }
 
   private void assertAccessDenied(Response response) {
-    assertEquals(Status.FORBIDDEN.getStatusCode(), response.getStatus());
+    assertRefused(Status.FORBIDDEN, ErrorInfo.CODE_ACCESS_ERROR, response);
+  }
+
+  private void assertCallNotFound(Response response) {
+    assertRefused(Status.NOT_FOUND, ErrorInfo.CODE_NOT_FOUND_ERROR, response);
+  }
+
+  private void assertRefused(Status status, String errorCode, Response response) {
+    assertEquals(status.getStatusCode(), response.getStatus());
     assertNoStore(response);
-    assertEquals(ErrorInfo.CODE_ACCESS_ERROR, ((ErrorInfo) response.getEntity()).getCode());
+    assertEquals(errorCode, ((ErrorInfo) response.getEntity()).getCode());
   }
 
   private void assertServerError(Response response) {

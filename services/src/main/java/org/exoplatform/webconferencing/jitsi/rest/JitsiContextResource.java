@@ -492,17 +492,27 @@ public class JitsiContextResource implements ResourceContainer {
       method = "POST",
       description = "Use this method to keep who a recording of a call belongs to, when the signed-in user becomes the moderator of the call. The owner and the participants are read from the call, and the signed-in user is its moderator. What is kept can be read for 24 hours after it is last saved, and is removed by a later save. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "204", description = "Request fulfilled."),
-      @ApiResponse(responseCode = "403", description = "No user is signed in, the call does not exist, its id is not in lower case or the user is not on it as more than a guest. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "400", description = "The call id is blank or not in lower case. Error code: " + ErrorInfo.CODE_CLIENT_ERROR),
+      @ApiResponse(responseCode = "401", description = "No user is signed in. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "403", description = "The user is on the call as a guest only. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
+      @ApiResponse(responseCode = "404", description = "The call does not exist or the user is not on it. Error code: " + ErrorInfo.CODE_NOT_FOUND_ERROR),
       @ApiResponse(responseCode = "500", description = "The call could not be read or the data kept. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
   public Response saveRecordingOwner(@QueryParam("callId") String callId) {
     String userId = currentUserId();
-    if (userId == null || isBlank(callId) || !callId.equals(callId.toLowerCase(Locale.ROOT))) {
-      return accessDenied();
+    if (userId == null) {
+      return refused(Status.UNAUTHORIZED, ErrorInfo.accessError("Unauthorized user"));
+    }
+    if (isBlank(callId) || !callId.equals(callId.toLowerCase(Locale.ROOT))) {
+      return refused(Status.BAD_REQUEST, ErrorInfo.clientError("The call id is blank or not in lower case"));
     }
     try {
       CallInfo call = webconferencing.getCall(callId);
-      if (call == null || call.getOwner() == null || !webconferencing.isOnCallAsMember(call, userId)) {
+      boolean member = call != null && call.getOwner() != null && webconferencing.isOnCallAsMember(call, userId);
+      if (!member && call != null && webconferencing.isOnCall(call, userId)) {
         return accessDenied();
+      }
+      if (!member) {
+        return refused(Status.NOT_FOUND, ErrorInfo.notFoundError("Call not found"));
       }
       recordingOwners.save(new UploadFileInfo(callId,
                                               call.getOwner().getId(),
@@ -696,8 +706,12 @@ public class JitsiContextResource implements ResourceContainer {
   }
 
   private static Response accessDenied() {
-    return Response.status(Status.FORBIDDEN)
-                   .entity(ErrorInfo.accessError("Access denied"))
+    return refused(Status.FORBIDDEN, ErrorInfo.accessError("Access denied"));
+  }
+
+  private static Response refused(Status status, ErrorInfo error) {
+    return Response.status(status)
+                   .entity(error)
                    .type(MediaType.APPLICATION_JSON)
                    .cacheControl(noStore())
                    .build();
