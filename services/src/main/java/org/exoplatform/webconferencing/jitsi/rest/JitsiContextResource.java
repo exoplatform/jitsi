@@ -482,7 +482,10 @@ public class JitsiContextResource implements ResourceContainer {
    * removed by a later save.
    *
    * @param callId the id of the call
-   * @return the response
+   * @return 204 once kept; 400 for a call id that is blank or not in lower case;
+   *         401 when no user is signed in; 403 for a user who is on the call as a
+   *         guest only; 404 when the call does not exist, has no owner, or the
+   *         user is not on it; 500 when the call can't be read or the data kept
    */
   @POST
   @Path("/recordingowner")
@@ -507,12 +510,12 @@ public class JitsiContextResource implements ResourceContainer {
     }
     try {
       CallInfo call = webconferencing.getCall(callId);
-      boolean member = call != null && call.getOwner() != null && webconferencing.isOnCallAsMember(call, userId);
-      if (!member && call != null && webconferencing.isOnCall(call, userId)) {
-        return accessDenied();
-      }
-      if (!member) {
+      if (call == null || call.getOwner() == null) {
         return refused(Status.NOT_FOUND, ErrorInfo.notFoundError("Call not found"));
+      }
+      if (!webconferencing.isOnCallAsMember(call, userId)) {
+        return webconferencing.isOnCall(call, userId) ? accessDenied()
+                                                      : refused(Status.NOT_FOUND, ErrorInfo.notFoundError("Call not found"));
       }
       recordingOwners.save(new UploadFileInfo(callId,
                                               call.getOwner().getId(),

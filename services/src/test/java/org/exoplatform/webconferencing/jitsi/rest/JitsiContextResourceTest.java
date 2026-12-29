@@ -689,8 +689,10 @@ class JitsiContextResourceTest {
     signIn("john");
     when(webconferencing.isOnCallAsMember(nullable(CallInfo.class), eq("john"))).thenReturn(true);
     assertCallNotFound(resource.saveRecordingOwner("p_unknown"));
-    // A call with no owner to keep
-    when(memberCall("p_john-ann", "john").getOwner()).thenReturn(null);
+    // A call with no owner to keep, for one of its participants
+    CallInfo callWithoutOwner = memberCall("p_john-ann", "john");
+    when(callWithoutOwner.getOwner()).thenReturn(null);
+    when(webconferencing.isOnCall(callWithoutOwner, "john")).thenReturn(true);
     assertCallNotFound(resource.saveRecordingOwner("p_john-ann"));
     // No call id
     assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner(" "));
