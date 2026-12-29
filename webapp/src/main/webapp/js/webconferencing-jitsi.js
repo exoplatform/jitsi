@@ -552,6 +552,10 @@
                 const buttonComponents = [];
                 buttonComponents.push(comp);
                 button.resolve(buttonComponents);
+              }).catch(err => {
+                // Not a rejection, as when the library can't be loaded
+                log.error("Error initializing the call button", err);
+                button.resolve([]);
               });
             } else {
               const message = "Button type not supported: " + buttonType;
