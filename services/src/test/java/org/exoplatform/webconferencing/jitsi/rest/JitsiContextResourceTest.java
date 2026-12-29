@@ -440,6 +440,30 @@ class JitsiContextResourceTest {
   }
 
   @Test
+  void noTokenIsSignedNorAcceptedWhenTheConnectorIsNotRegistered() throws Exception {
+    when(webconferencing.getProvider(JitsiProvider.TYPE)).thenReturn(null);
+    JitsiContextResource withoutProvider = new JitsiContextResource(webconferencing, null, null, mock(OrganizationService.class));
+    signIn("john");
+    assertUnavailable(withoutProvider.token(requestWithToken(null), null, null, null));
+    assertUnavailable(withoutProvider.callToken(requestWithToken(null), "p_john-mary", null));
+    assertUnavailable(withoutProvider.upload(requestWithToken(null), gatewayToken(EXTERNAL_SECRET)));
+    verify(webconferencing, never()).getCall(anyString());
+  }
+
+  @Test
+  void noServiceTokenIsSignedWithoutTheInternalSecret() {
+    when(provider.getInternalAuthSecret()).thenReturn(null);
+    signIn("john");
+    assertUnavailable(resource.token(requestWithToken(null), null, null, null));
+  }
+
+  private void assertUnavailable(Response response) {
+    assertEquals(Status.SERVICE_UNAVAILABLE.getStatusCode(), response.getStatus());
+    assertEquals(ErrorInfo.CODE_SERVER_ERROR, ((ErrorInfo) response.getEntity()).getCode());
+    assertNoStore(response);
+  }
+
+  @Test
   void aUserOnACallGetsItsTokenWithTheRecordingOwnerReadFromTheCall() throws Exception {
     CallInfo call = privateCall("p_john-mary", "john", "mary");
     when(webconferencing.isOnCall(call, "mary")).thenReturn(true);

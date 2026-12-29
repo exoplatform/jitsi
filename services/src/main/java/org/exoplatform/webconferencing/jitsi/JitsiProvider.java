@@ -37,6 +37,8 @@ import org.exoplatform.social.core.space.model.Space;
 import org.exoplatform.social.core.space.spi.SpaceService;
 import org.exoplatform.webconferencing.ActiveCallProvider;
 import org.exoplatform.webconferencing.CallProvider;
+import org.exoplatform.webconferencing.InstallationSecret;
+import org.exoplatform.webconferencing.InstallationSecretService;
 import org.exoplatform.webconferencing.UserInfo.IMInfo;
 import org.exoplatform.commons.api.settings.SettingService;
 
@@ -77,6 +79,29 @@ public class JitsiProvider extends CallProvider {
   /** The path a Jitsi meeting link carries before its call id. */
   public static final String CALL_URL_PATH               = "/jitsi/meet/";
 
+  /** The name under which the internal auth secret is resolved. */
+  static final String        INTERNAL_AUTH_SECRET_NAME           = "webconferencing.jitsi.internal.secret";
+
+  /** SHA-256 of a value that does not count as an own secret. */
+  static final String        INTERNAL_AUTH_SECRET_REFUSED_SHA256 =
+                                                                 "80f58b2beb96cebaeee61b9c9af5746457494034703a3cf356b28e60e1e07dfc";
+
+  /** SHA-256 of another value that does not count as an own secret. */
+  static final String        EXTERNAL_AUTH_SECRET_REFUSED_SHA256 =
+                                                                 "fbec54cbe3e2fd8d4893b3e681e50d10be9bacf9798c810b5ec0fd960542446c";
+
+  /**
+   * SHA-256 of the values that do not count as an own secret, the same for the
+   * internal and the external auth secret: the two above and one of the secret
+   * of the call sessions.
+   */
+  private static final String[] REFUSED_SHA256                   = { INTERNAL_AUTH_SECRET_REFUSED_SHA256,
+      EXTERNAL_AUTH_SECRET_REFUSED_SHA256, "059ad5e40ec22575e696893fdbaca768594b74f66e58337f0b3ea103f34a6208" };
+
+  /** Logged when the external auth secret cannot be used. */
+  static final String        EXTERNAL_AUTH_SECRET_MISSING        =
+                                                          "Jitsi calls are disabled. Set webconferencing.jitsi.external.secret to a new random value of at least 32 characters, and EXO_JWT_SECRET of the call service to the same value.";
+
   /**
    * Settings for Jitsi provider.
    */
@@ -111,8 +136,8 @@ public class JitsiProvider extends CallProvider {
     // side (in Javascript provider module).
   }
 
-  /** The internal auth secret. */
-  protected final String internalAuthSecret;
+  /** The internal auth secret, which may not be resolved yet. */
+  private final InstallationSecret internalAuthSecret;
 
   /** The external auth secret. */
   protected final String externalAuthSecret;
@@ -130,27 +155,32 @@ public class JitsiProvider extends CallProvider {
    *
    * @param profileSettings the profile settings
    * @param params the params (from configuration.xml)
-   * @throws ConfigurationException the configuration exception
+   * @param installationSecretService prepares the internal auth secret
+   * @throws ConfigurationException when the external auth secret or the service
+   *           url cannot be used: the provider is not registered then
    */
-  public JitsiProvider(UserProfileSettingsService profileSettings, InitParams params, SettingService settingService, IdentityManager identityManager, SpaceService spaceService) throws ConfigurationException {
+  public JitsiProvider(UserProfileSettingsService profileSettings,
+                       InitParams params,
+                       SettingService settingService,
+                       IdentityManager identityManager,
+                       SpaceService spaceService,
+                       InstallationSecretService installationSecretService)
+      throws ConfigurationException {
     super(params);
-    String internalAuthSecret = this.config.get(CONFIG_INTERNAL_AUTH_SECRET);
-    if (internalAuthSecret == null || (internalAuthSecret = internalAuthSecret.trim()).length() == 0) {
-      throw new ConfigurationException(CONFIG_INTERNAL_AUTH_SECRET + " required and should be non empty.");
-    }
-    this.internalAuthSecret = internalAuthSecret;
-
-    String externalAuthSecret = this.config.get(CONFIG_EXTERNAL_AUTH_SECRET);
-    if (externalAuthSecret == null || (externalAuthSecret = externalAuthSecret.trim()).length() == 0) {
-      throw new ConfigurationException(CONFIG_EXTERNAL_AUTH_SECRET + " required and should be non empty.");
-    }
-    this.externalAuthSecret = externalAuthSecret;
+    this.externalAuthSecret = checkExternalAuthSecret(this.config.get(CONFIG_EXTERNAL_AUTH_SECRET));
 
     String serviceUrl = this.config.get(CONFIG_SERVICE_URL);
     if (serviceUrl == null || (serviceUrl = serviceUrl.trim()).length() == 0) {
       throw new ConfigurationException(CONFIG_SERVICE_URL + " required and should be non empty.");
     }
     this.url = serviceUrl;
+
+    String configuredInternalAuthSecret = this.config.get(CONFIG_INTERNAL_AUTH_SECRET);
+    this.internalAuthSecret =
+                            installationSecretService.prepare(INTERNAL_AUTH_SECRET_NAME,
+                                                              configuredInternalAuthSecret == null ? null
+                                                                                                   : configuredInternalAuthSecret.trim(),
+                                                              REFUSED_SHA256);
 
     if (profileSettings != null) {
       // add plugin programmatically as it's an integral part of the provider
@@ -169,17 +199,25 @@ public class JitsiProvider extends CallProvider {
    * @param params the params (from configuration.xml)
    * @throws ConfigurationException the configuration exception
    */
-  public JitsiProvider(InitParams params, SettingService settingService, IdentityManager identityManager, SpaceService spaceService) throws ConfigurationException {
-    this(null, params, settingService, identityManager, spaceService);
+  public JitsiProvider(InitParams params,
+                       SettingService settingService,
+                       IdentityManager identityManager,
+                       SpaceService spaceService,
+                       InstallationSecretService installationSecretService)
+      throws ConfigurationException {
+    this(null, params, settingService, identityManager, spaceService, installationSecretService);
   }
 
   /**
-   * Gets the internal auth secret.
+   * Gets the internal auth secret: the configured one when it can be used,
+   * otherwise the one generated and stored for the installation. It never
+   * waits.
    *
-   * @return the internal auth secret
+   * @return the internal auth secret, or <code>null</code> while it is not
+   *         resolved: nothing is to be signed or verified then
    */
   public String getInternalAuthSecret() {
-    return this.internalAuthSecret;
+    return this.internalAuthSecret.get();
   }
 
   /**
@@ -314,6 +352,16 @@ public class JitsiProvider extends CallProvider {
     return callId.isEmpty() ? null : callId;
   }
 
+
+  private static String checkExternalAuthSecret(String secret) throws ConfigurationException {
+    String trimmed = secret == null ? "" : secret.trim();
+    // Refuses a blank or unresolved value, a refused hash and less than 32 bytes
+    if (!InstallationSecretService.isOwnSecret(trimmed, REFUSED_SHA256)) {
+      LOG.error(EXTERNAL_AUTH_SECRET_MISSING);
+      throw new ConfigurationException("The Jitsi connector is not registered");
+    }
+    return trimmed;
+  }
 
   @Override
   public void setConfiguredForIdentity(String spaceId, boolean configured) {

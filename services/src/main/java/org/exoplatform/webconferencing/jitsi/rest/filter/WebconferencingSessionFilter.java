@@ -82,9 +82,10 @@ public class WebconferencingSessionFilter extends AbstractFilter implements Filt
       if (checkAuthToken(req)) {
         String webconfToken = getCookie(req, WebConferencingService.SESSION_TOKEN_COOKIE);
         Claims claims = null;
-        if (webconfToken != null) {
+        String secretKey = webconfToken == null ? null : getWebconferencing().getSecretKey();
+        if (secretKey != null) {
           try {
-            claims = parseJWT(webconfToken, getWebconferencing().getSecretKey());
+            claims = parseJWT(webconfToken, secretKey);
           } catch (Exception e) {
             LOG.warn("Cannot parse JWT session token from cookie", e.getMessage());
           }
@@ -241,6 +242,10 @@ public class WebconferencingSessionFilter extends AbstractFilter implements Filt
    */
   protected boolean checkAuthToken(HttpServletRequest request) {
     JitsiProvider provider = (JitsiProvider) getWebconferencing().getProvider(JitsiProvider.TYPE);
+    if (provider == null) {
+      // No connector, no secret to verify a token with
+      return false;
+    }
     if (request.getHeader(AUTH_TOKEN_ATTRIBUTE) != null) {
       String token = request.getHeader(AUTH_TOKEN_ATTRIBUTE);
       Claims claims = null;

@@ -43,9 +43,9 @@
           <property name="service-url" value="${webconferencing.jitsi.url:https://dev03.exoplatform.org:8843}" />
           <!-- property name="service-url" value="${webconferencing.jitsi.url:http://devhost.exoplatform.org:8001}" / -->
           <property name="internal-auth-secret"
-            value="${webconferencing.jitsi.internal.secret:mQzPudDBpSAqUwM0FY2r86gNAd6be5tN1xqwdFDOb4Us1DT4Ti}" />
+            value="${webconferencing.jitsi.internal.secret:}" />
           <property name="external-auth-secret"
-            value="${webconferencing.jitsi.external.secret:mQzPudDBpSAqUwM0FY2r86gNAd6be5tN1xqwdFDOb4Us1DT4Tx}" />
+            value="${webconferencing.jitsi.external.secret:}" />
         </properties-param>
       </init-params>
     </component-plugin>

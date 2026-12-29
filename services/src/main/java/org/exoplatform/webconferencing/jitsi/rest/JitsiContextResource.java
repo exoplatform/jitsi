@@ -198,6 +198,9 @@ public class JitsiContextResource implements ResourceContainer {
   @Path("/upload")
   @Consumes(MediaType.MULTIPART_FORM_DATA)
   public Response upload(@Context HttpServletRequest request, @QueryParam("token") String token) {
+    if (provider == null) {
+      return unavailable();
+    }
     String callId = null;
     String owner = null;
     String type = null;
@@ -334,11 +337,16 @@ public class JitsiContextResource implements ResourceContainer {
       description = "Use this method to read a service token valid 10 minutes. A request with no signed-in user gets it only for a call and an invitation it holds, and for a guest id no call holds yet: the token is issued for that id followed by a dash and a random UUID, the id cut first when the whole would exceed 255 characters, and that id is returned as guestId next to the token. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Token object returned."),
       @ApiResponse(responseCode = "403", description = "A token is not available to the current request. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
-      @ApiResponse(responseCode = "500", description = "The invitation or the guest id could not be checked. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
+      @ApiResponse(responseCode = "500", description = "The invitation or the guest id could not be checked. Error code: " + ErrorInfo.CODE_SERVER_ERROR),
+      @ApiResponse(responseCode = "503", description = "Jitsi calls are not available. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
   public Response token(@Context HttpServletRequest request,
                         @QueryParam("callId") String callId,
                         @QueryParam("inviteId") String inviteId,
                         @QueryParam("guestId") String guestId) {
+    String secret = provider == null ? null : provider.getInternalAuthSecret();
+    if (secret == null) {
+      return unavailable();
+    }
     boolean guest = currentUserId() == null;
     if (guest) {
       if (isBlank(callId) || isBlank(inviteId) || isBlank(guestId)) {
@@ -365,7 +373,7 @@ public class JitsiContextResource implements ResourceContainer {
     if (guest) {
       token.claim(SCOPE_CLAIM, GUEST_SCOPE).claim(GUEST_ID_CLAIM, issuedGuestId);
     }
-    String jwt = token.signWith(Keys.hmacShaKeyFor(provider.getInternalAuthSecret().getBytes())).compact();
+    String jwt = token.signWith(Keys.hmacShaKeyFor(secret.getBytes())).compact();
     String entity = "{\"token\": \" " + jwt + "\""
         + (guest ? ", \"guestId\": " + JSONObject.quote(issuedGuestId) : "") + "}";
     return Response.ok().entity(entity).cacheControl(noStore()).build();
@@ -397,10 +405,14 @@ public class JitsiContextResource implements ResourceContainer {
       description = "Use this method to read the token, valid 10 minutes, that opens one call on the Jitsi server. A signed-in user gets it for a call they are on; a request with no signed-in user gets it with the service token of a guest the call holds. The response is private and not cached.")
   @ApiResponses(value = { @ApiResponse(responseCode = "200", description = "Request fulfilled. Token object returned."),
       @ApiResponse(responseCode = "403", description = "The call does not exist, its id is not in lower case or the caller is not on it. Error code: " + ErrorInfo.CODE_ACCESS_ERROR),
-      @ApiResponse(responseCode = "500", description = "The call could not be read. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
+      @ApiResponse(responseCode = "500", description = "The call could not be read. Error code: " + ErrorInfo.CODE_SERVER_ERROR),
+      @ApiResponse(responseCode = "503", description = "Jitsi calls are not available. Error code: " + ErrorInfo.CODE_SERVER_ERROR)})
   public Response callToken(@Context HttpServletRequest request,
                             @QueryParam("callId") String callId,
                             @QueryParam("guestName") String guestName) {
+    if (provider == null) {
+      return unavailable();
+    }
     String userId = currentUserId();
     boolean guest = userId == null;
     if (guest) {
@@ -469,6 +481,14 @@ public class JitsiContextResource implements ResourceContainer {
     cacheControl.setNoCache(true);
     cacheControl.setNoStore(true);
     return cacheControl;
+  }
+
+  private static Response unavailable() {
+    return Response.status(Status.SERVICE_UNAVAILABLE)
+                   .entity(ErrorInfo.serverError("Jitsi calls are not available"))
+                   .type(MediaType.APPLICATION_JSON)
+                   .cacheControl(noStore())
+                   .build();
   }
 
   /**
