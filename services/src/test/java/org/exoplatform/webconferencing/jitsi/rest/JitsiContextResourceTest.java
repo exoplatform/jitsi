@@ -24,15 +24,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Date;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -47,8 +54,13 @@ import javax.ws.rs.core.Response.Status;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
+import org.exoplatform.commons.api.settings.SettingService;
+import org.exoplatform.commons.api.settings.SettingValue;
+import org.exoplatform.commons.api.settings.data.Context;
+import org.exoplatform.commons.api.settings.data.Scope;
 import org.exoplatform.services.organization.OrganizationService;
 import org.exoplatform.services.organization.User;
 import org.exoplatform.services.organization.UserHandler;
@@ -61,11 +73,13 @@ import org.exoplatform.webconferencing.ContextInfo;
 import org.exoplatform.webconferencing.Utils;
 import org.exoplatform.webconferencing.CallInfo;
 import org.exoplatform.webconferencing.InvalidCallException;
+import org.exoplatform.webconferencing.UploadFileInfo;
 import org.exoplatform.webconferencing.UserInfo;
 import org.exoplatform.webconferencing.WebConferencingService;
 import org.exoplatform.webconferencing.client.ErrorInfo;
 import org.exoplatform.webconferencing.dao.StorageException;
 import org.exoplatform.webconferencing.jitsi.JitsiProvider;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import io.jsonwebtoken.Claims;
@@ -95,6 +109,11 @@ class JitsiContextResourceTest {
 
   private JitsiContextResource     resource;
 
+  private SettingService           settingService;
+
+  /** The settings the resource keeps in the store, by setting name. */
+  private final Map<String, String> settings = new LinkedHashMap<>();
+
   @BeforeEach
   void setUp() throws Exception {
     webconferencing = mock(WebConferencingService.class);
@@ -106,7 +125,8 @@ class JitsiContextResourceTest {
     OrganizationService organization = mock(OrganizationService.class);
     userHandler = mock(UserHandler.class);
     when(organization.getUserHandler()).thenReturn(userHandler);
-    resource = new JitsiContextResource(webconferencing, null, null, organization);
+    settingService = storeOfSettings();
+    resource = new JitsiContextResource(webconferencing, null, null, organization, settingService);
     ConversationState.setCurrent(null);
   }
 
@@ -432,7 +452,11 @@ class JitsiContextResourceTest {
   @Test
   void theSettingsErrorWhenTheProviderIsNotRegisteredIsNotStored() {
     when(webconferencing.getProvider(JitsiProvider.TYPE)).thenReturn(null);
-    JitsiContextResource withoutProvider = new JitsiContextResource(webconferencing, null, null, mock(OrganizationService.class));
+    JitsiContextResource withoutProvider = new JitsiContextResource(webconferencing,
+                                                                    null,
+                                                                    null,
+                                                                    mock(OrganizationService.class),
+                                                                    settingService);
     signIn("john");
     Response response = withoutProvider.settings(requestWithToken(null));
     assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
@@ -580,6 +604,326 @@ class JitsiContextResourceTest {
     verify(webconferencing).uploadFile(any(), eq(request));
   }
 
+  /**
+   * The request holds the call id only: the owner, its type and the
+   * participants are those of the stored call, the moderator is the signed-in
+   * user. Mutants: the owner kept as the signed-in user; the participants kept
+   * without the moderator.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void whoTheRecordingBelongsToIsKeptFromTheCallAndTheSignedInUser() throws Exception {
+    memberCall("p_john-mary", "mary");
+    signIn("mary");
+    Response response = resource.saveRecordingOwner("p_john-mary");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+    assertNoStore(response);
+    assertEquals(1, settings.size());
+    Map.Entry<String, String> setting = settings.entrySet().iterator().next();
+    assertTrue(setting.getKey().length() <= 200, setting.getKey());
+    JSONObject kept = new JSONObject(setting.getValue());
+    assertEquals(Set.of("owner", "type", "moderator", "participants", "savedDate"), kept.keySet());
+    assertEquals("john", kept.getString("owner"));
+    assertEquals("user", kept.getString("type"));
+    assertEquals("mary", kept.getString("moderator"));
+    assertEquals(Set.of("john", "mary"), Set.copyOf(kept.getJSONArray("participants").toList()));
+    assertTrue(Math.abs(System.currentTimeMillis() - kept.getLong("savedDate")) < TimeUnit.MINUTES.toMillis(1));
+  }
+
+  /**
+   * One setting per call: the member who became the moderator last is kept.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theLastMemberWhoBecameTheModeratorIsKept() throws Exception {
+    CallInfo call = memberCall("p_john-mary", "john");
+    when(webconferencing.isOnCallAsMember(call, "mary")).thenReturn(true);
+    signIn("john");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner("p_john-mary").getStatus());
+    signIn("mary");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner("p_john-mary").getStatus());
+    assertEquals(1, settings.size());
+    assertEquals("mary", new JSONObject(settings.values().iterator().next()).getString("moderator"));
+  }
+
+  /**
+   * A call id holds up to 255 characters, a setting name fewer: each call is
+   * kept under a name of its own that fits, and its upload finds it. Mutant: the
+   * call id as the setting name.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aCallWithTheLongestIdIsKeptAndUploaded() throws Exception {
+    String callId = "g_" + "a".repeat(253);
+    String otherId = "g_" + "a".repeat(252) + "b";
+    memberCall(callId, "john");
+    memberCall(otherId, "john");
+    signIn("john");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner(callId).getStatus());
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner(otherId).getStatus());
+    assertEquals(2, settings.size());
+    assertTrue(settings.keySet().stream().allMatch(name -> name.length() <= 200), settings.keySet().toString());
+    assertEquals(Status.OK.getStatusCode(), resource.upload(requestWithToken(null), linkToken(callId)).getStatus());
+  }
+
+  @Test
+  void nothingIsKeptForACallerWhoIsNotAMemberOfTheCall() throws Exception {
+    CallInfo call = memberCall("p_john-mary", "john");
+    when(webconferencing.isOnCall(call, "ann")).thenReturn(true);
+    when(webconferencing.isOnCallAsMember(call, "ann")).thenReturn(false);
+    when(webconferencing.isOnCallAsMember(any(), isNull())).thenReturn(true);
+    // No user signed in, then an anonymous one
+    assertRefused(Status.UNAUTHORIZED, ErrorInfo.CODE_ACCESS_ERROR, resource.saveRecordingOwner("p_john-mary"));
+    signIn(IdentityConstants.ANONIM);
+    assertRefused(Status.UNAUTHORIZED, ErrorInfo.CODE_ACCESS_ERROR, resource.saveRecordingOwner("p_john-mary"));
+    // Not on the call: the same answer as for a call that does not exist
+    signIn("mallory");
+    assertCallNotFound(resource.saveRecordingOwner("p_john-mary"));
+    // On the call as a guest only
+    signIn("ann");
+    assertAccessDenied(resource.saveRecordingOwner("p_john-mary"));
+    // A call that does not exist
+    signIn("john");
+    when(webconferencing.isOnCallAsMember(nullable(CallInfo.class), eq("john"))).thenReturn(true);
+    assertCallNotFound(resource.saveRecordingOwner("p_unknown"));
+    // A call with no owner to keep, for one of its participants
+    CallInfo callWithoutOwner = memberCall("p_john-ann", "john");
+    when(callWithoutOwner.getOwner()).thenReturn(null);
+    when(webconferencing.isOnCall(callWithoutOwner, "john")).thenReturn(true);
+    assertCallNotFound(resource.saveRecordingOwner("p_john-ann"));
+    // No call id
+    assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner(" "));
+    assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner(null));
+    assertTrue(settings.isEmpty(), settings.toString());
+    verify(settingService, never()).set(any(), any(), anyString(), any());
+  }
+
+  @Test
+  void nothingIsKeptForACallWhoseIdIsNotInLowerCase() throws Exception {
+    memberCall("p_john-Mary", "john");
+    signIn("john");
+    assertRefused(Status.BAD_REQUEST, ErrorInfo.CODE_CLIENT_ERROR, resource.saveRecordingOwner("p_john-Mary"));
+    assertTrue(settings.isEmpty(), settings.toString());
+  }
+
+  @Test
+  void nothingIsKeptWhenTheCallCannotBeRead() throws Exception {
+    when(webconferencing.getCall("p_john-mary")).thenThrow(new InvalidCallException("unavailable"));
+    signIn("john");
+    assertServerError(resource.saveRecordingOwner("p_john-mary"));
+    assertTrue(settings.isEmpty(), settings.toString());
+  }
+
+  @Test
+  void theRequestFailsWhenWhoTheRecordingBelongsToCannotBeSaved() throws Exception {
+    doThrow(new IllegalStateException("unavailable")).when(settingService).set(any(), any(), anyString(), any());
+    memberCall("p_john-mary", "john");
+    signIn("john");
+    assertServerError(resource.saveRecordingOwner("p_john-mary"));
+    assertTrue(settings.isEmpty(), settings.toString());
+  }
+
+  /**
+   * A save removes what is saved more than 48 hours before, and keeps the rest.
+   * Mutants: nothing removed; everything but the saved call removed; the newer
+   * ones removed instead of the older.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void aSaveRemovesWhatWasKeptMoreThanTwoDaysAgo() throws Exception {
+    settings.put("outdated", keptAt(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(49)));
+    settings.put("recent", keptAt(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(47)));
+    memberCall("p_john-mary", "john");
+    signIn("john");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner("p_john-mary").getStatus());
+    assertEquals(2, settings.size(), settings.toString());
+    assertTrue(settings.containsKey("recent"));
+    assertFalse(settings.containsKey("outdated"));
+    verify(settingService, times(1)).getSettingsByContextAndScope(anyString(), anyString(), anyString(), anyString());
+    verify(settingService, times(1)).remove(any(), any(), anyString());
+  }
+
+  @Test
+  void whatIsSavedIsKeptWhenTheOutdatedOnesCannotBeRemoved() throws Exception {
+    doThrow(new IllegalStateException("unavailable")).when(settingService)
+                                                     .getSettingsByContextAndScope(anyString(), anyString(), anyString(), anyString());
+    memberCall("p_john-mary", "john");
+    signIn("john");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner("p_john-mary").getStatus());
+    assertEquals(1, settings.size());
+  }
+
+  /**
+   * The link's token holds the call id only: what the platform kept tells who
+   * the recording belongs to, whatever else the token claims, the one-to-one
+   * call being removed by then. It is read from the store, never from the cache
+   * of a server. Mutants: the token's claims used; the cache read.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theUploadOfALinkThatNamesTheCallOnlySavesTheRecordingForWhatIsKept() throws Exception {
+    memberCall("p_john-mary", "mary");
+    signIn("mary");
+    assertEquals(Status.NO_CONTENT.getStatusCode(), resource.saveRecordingOwner("p_john-mary").getStatus());
+    ConversationState.setCurrent(null);
+    when(webconferencing.getCall("p_john-mary")).thenReturn(null);
+    HttpServletRequest request = requestWithToken(null);
+    String token = externalToken().claim("action", "recording_upload")
+                                  .claim("callId", "p_john-mary")
+                                  .claim("owner", "eve")
+                                  .claim("type", "space")
+                                  .claim("moderator", "eve")
+                                  .claim("participants", List.of("eve"))
+                                  .compact();
+    assertEquals(Status.OK.getStatusCode(), resource.upload(request, token).getStatus());
+    UploadFileInfo saved = uploadedInfo(request);
+    assertEquals("p_john-mary", saved.getCallId());
+    assertEquals("john", saved.getIdentity());
+    assertEquals("user", saved.getType());
+    assertEquals("mary", saved.getUser());
+    assertEquals(Set.of("john", "mary"), Set.copyOf(saved.getParticipants()));
+    verify(settingService, never()).get(any(), any(), anyString());
+  }
+
+  /**
+   * Nothing kept, what was kept more than 24 hours before, or a token that names
+   * no call: the upload is refused with one fixed text. Mutant: what is
+   * outdated read as kept.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theUploadIsRefusedWhenNothingIsKeptOfTheCall() throws Exception {
+    HttpServletRequest request = requestWithToken(null);
+    assertNothingKept(resource.upload(request, linkToken("p_john-mary")));
+    memberCall("p_john-mary", "john");
+    signIn("john");
+    resource.saveRecordingOwner("p_john-mary");
+    assertEquals(Status.OK.getStatusCode(), resource.upload(request, linkToken("p_john-mary")).getStatus());
+    Response otherUse = resource.upload(request, uploadToken("call_access"));
+    assertEquals("{\"error\":\"JWT token is invalid\"}", otherUse.getEntity());
+    ageKept(TimeUnit.HOURS.toMillis(23));
+    assertEquals(Status.OK.getStatusCode(), resource.upload(request, linkToken("p_john-mary")).getStatus());
+    ageKept(TimeUnit.HOURS.toMillis(2));
+    assertNothingKept(resource.upload(request, linkToken("p_john-mary")));
+    assertNothingKept(resource.upload(request, externalToken().claim("action", "recording_upload").compact()));
+    verify(webconferencing, times(2)).uploadFile(any(), any());
+  }
+
+  @Test
+  void theUploadFailsWhenWhatIsKeptCannotBeRead() throws Exception {
+    doThrow(new IllegalStateException("unavailable")).when(settingService).getFromStore(any(), any(), anyString());
+    Response response = resource.upload(requestWithToken(null), linkToken("p_john-mary"));
+    assertEquals(Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
+    verify(webconferencing, never()).uploadFile(any(), any());
+  }
+
+  /**
+   * A call app that keeps who the recording belongs to signs it in the link: the
+   * upload takes it from the token, without reading what the platform kept.
+   *
+   * @throws Exception never
+   */
+  @Test
+  void theUploadOfALinkThatHoldsWhoTheRecordingBelongsToReadsNothingKept() throws Exception {
+    HttpServletRequest request = requestWithToken(null);
+    assertEquals(Status.OK.getStatusCode(), resource.upload(request, uploadToken(null)).getStatus());
+    UploadFileInfo saved = uploadedInfo(request);
+    assertEquals("p_john-mary", saved.getCallId());
+    assertEquals("john", saved.getIdentity());
+    assertEquals("user", saved.getType());
+    assertEquals("john", saved.getUser());
+    assertEquals(List.of("john", "mary"), saved.getParticipants());
+    verify(settingService, never()).getFromStore(any(), any(), anyString());
+  }
+
+  private CallInfo memberCall(String callId, String userId) throws Exception {
+    CallInfo call = privateCall(callId, "john", "mary");
+    when(webconferencing.isOnCallAsMember(call, userId)).thenReturn(true);
+    return call;
+  }
+
+  private UploadFileInfo uploadedInfo(HttpServletRequest request) throws Exception {
+    ArgumentCaptor<UploadFileInfo> captor = ArgumentCaptor.forClass(UploadFileInfo.class);
+    verify(webconferencing).uploadFile(captor.capture(), eq(request));
+    return captor.getValue();
+  }
+
+  private void assertNothingKept(Response response) throws Exception {
+    assertEquals(Status.BAD_REQUEST.getStatusCode(), response.getStatus());
+    assertEquals("{\"error\":\"No owner is kept for the recording of this call\"}", response.getEntity());
+  }
+
+  private JwtBuilder externalToken() {
+    return Jwts.builder().setSubject("exo-webconf").signWith(Keys.hmacShaKeyFor(EXTERNAL_SECRET.getBytes()));
+  }
+
+  private String linkToken(String callId) {
+    return externalToken().claim("action", "recording_upload").claim("callId", callId).compact();
+  }
+
+  private static String keptAt(long savedDate) {
+    return new JSONObject().put("owner", "john")
+                           .put("type", "user")
+                           .put("moderator", "john")
+                           .put("participants", new JSONArray().put("john"))
+                           .put("savedDate", savedDate)
+                           .toString();
+  }
+
+  /** Makes every kept setting older by the given time. */
+  private void ageKept(long milliseconds) {
+    settings.replaceAll((name, value) -> {
+      JSONObject kept = new JSONObject(value);
+      return kept.put("savedDate", kept.getLong("savedDate") - milliseconds).toString();
+    });
+  }
+
+  /**
+   * A settings service of one server: it saves to the store and reads from it,
+   * its own cache holding nothing that another server saved.
+   */
+  private SettingService storeOfSettings() {
+    SettingService service = mock(SettingService.class);
+    doAnswer(invocation -> {
+      assertSettingsOf(invocation.getArgument(0), invocation.getArgument(1));
+      SettingValue<?> value = invocation.getArgument(3);
+      settings.put(invocation.getArgument(2), String.valueOf(value.getValue()));
+      return null;
+    }).when(service).set(any(), any(), anyString(), any());
+    doAnswer(invocation -> {
+      assertSettingsOf(invocation.getArgument(0), invocation.getArgument(1));
+      String value = settings.get(invocation.<String> getArgument(2));
+      return value == null ? null : SettingValue.create(value);
+    }).when(service).getFromStore(any(), any(), anyString());
+    doAnswer(invocation -> {
+      assertSettingsOf(invocation.getArgument(0), invocation.getArgument(1));
+      settings.remove(invocation.<String> getArgument(2));
+      return null;
+    }).when(service).remove(any(), any(), anyString());
+    doAnswer(invocation -> {
+      Map<String, SettingValue<String>> values = new HashMap<>();
+      // The store finds the settings of a scope by the type and id of both
+      if (List.of(Context.GLOBAL.getName(), Context.GLOBAL.getId(), "APPLICATION", "JitsiRecordingOwner")
+              .equals(List.of(invocation.getArguments()))) {
+        settings.forEach((name, value) -> values.put(name, SettingValue.create(value)));
+      }
+      return values;
+    }).when(service).getSettingsByContextAndScope(anyString(), anyString(), anyString(), anyString());
+    return service;
+  }
+
+  private static void assertSettingsOf(Context context, Scope scope) {
+    assertEquals(Context.GLOBAL, context);
+    assertEquals("APPLICATION", scope.getName());
+    assertEquals("JitsiRecordingOwner", scope.getId());
+  }
+
   private CallInfo privateCall(String callId, String ownerId, String otherId) throws Exception {
     UserInfo owner = new UserInfo(ownerId, ownerId, ownerId);
     CallInfo call = mock(CallInfo.class);
@@ -607,9 +951,17 @@ class JitsiContextResourceTest {
   }
 
   private void assertAccessDenied(Response response) {
-    assertEquals(Status.FORBIDDEN.getStatusCode(), response.getStatus());
+    assertRefused(Status.FORBIDDEN, ErrorInfo.CODE_ACCESS_ERROR, response);
+  }
+
+  private void assertCallNotFound(Response response) {
+    assertRefused(Status.NOT_FOUND, ErrorInfo.CODE_NOT_FOUND_ERROR, response);
+  }
+
+  private void assertRefused(Status status, String errorCode, Response response) {
+    assertEquals(status.getStatusCode(), response.getStatus());
     assertNoStore(response);
-    assertEquals(ErrorInfo.CODE_ACCESS_ERROR, ((ErrorInfo) response.getEntity()).getCode());
+    assertEquals(errorCode, ((ErrorInfo) response.getEntity()).getCode());
   }
 
   private void assertServerError(Response response) {
