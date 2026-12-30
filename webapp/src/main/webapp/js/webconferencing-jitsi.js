@@ -120,29 +120,62 @@
         return callMembers;
       };
 
-      var groupCallId = function(context) {
-        let callId;
+      // The characters that the transliteration library leaves as they are
+      const PLAIN_LATIN_TEXT = /^[\x20-\x7E]*$/;
+      const TRANSLITERATION_MODULE = "SHARED/transliteration";
+
+      /**
+       * Loads the transliteration library, which adds slugify() and transliterate() to the window.
+       */
+      var loadTransliteration = function() {
+        if (window.slugify) {
+          return Promise.resolve();
+        }
+        // window.require: the require of a platform script gives only what the script already depends on
+        return new Promise((resolve, reject) => window.require([TRANSLITERATION_MODULE], () => resolve(), err => {
+          // The loader never answers again for a module that failed to load, unless it forgets it
+          window.require.undef(TRANSLITERATION_MODULE);
+          reject(err);
+        }));
+      };
+
+      if (window.location.pathname.startsWith(CALL_URL_PATH)) {
+        // The call page writes the name of a guest with transliterate()
+        loadTransliteration().catch(err => log.error("Error loading the transliteration library", err));
+      }
+
+      /**
+       * Makes a call ID from a text, as the slugify() function of the transliteration library: the characters
+       * converted to plain Latin ones, any others than letters, digits, '-', '_', '.' and '~' replaced by one '-',
+       * every '-' at the start and one at the end removed, in lower case. A plain Latin text is made without the
+       * library and gives the same ID, which the calls already stored have.
+       */
+      var toCallId = function(text) {
+        if (PLAIN_LATIN_TEXT.test(text)) {
+          return text.replace(/[^a-zA-Z0-9\-_.~]+/g, "-").replace(/^-+|-$/g, "").toLowerCase();
+        }
+        return window.slugify(text);
+      };
+
+      var groupCallName = function(context) {
         if (context.isSpaceEvent && context.spaceId) {
           // Space events
-          callId = "g_" + context.spaceId + "-" + uuidv4().replaceAll("-", "");
+          return "g_" + context.spaceId + "-" + uuidv4().replaceAll("-", "");
         } else {
           // We support spaces and chat rooms in group calls
           // TODO use roomId for chat room - they are unique
-          callId = "g_" + (context.isSpace ? context.spaceId : context.roomName);
+          return "g_" + (context.isSpace ? context.spaceId : context.roomName);
         }
-        // Transliterate callId
-        return window.slugify(callId);
       };
 
-      var userCallId = function(currentUser, targetUser) {
+      var userCallName = function(currentUser, targetUser) {
         // Sort call members to have always the same ID for two
         // parts independently on who started the call
         var callMembersAsc = getCallMembers(currentUser, targetUser).map(function(member) {
           return member.id;
         }).slice();
         callMembersAsc.sort();
-        // Transliterate callId
-        return window.slugify("p_" + callMembersAsc.join("-"));
+        return "p_" + callMembersAsc.join("-");
       };
 
       var message = function (key) {
@@ -150,14 +183,20 @@
       };
 
       /**
-       * Creates callId for given context and target. Method for internal use when the target (details of the context) already fetched.
+       * Creates callId for given context and target. Method for internal use when the target (details of the context) already fetched
+       * and the library that its name may need is loaded, which prepareCallId() does before the call button is shown.
        */
       var getCallId = function(context, target) {
-        if (context.isGroup) {
-          return groupCallId(context);
-        } else {
-          return userCallId(context.currentUser, target);
-        }
+        return toCallId(context.isGroup ? groupCallName(context) : userCallName(context.currentUser, target));
+      };
+
+      /**
+       * Creates callId for given context and target, once the library is loaded when its name needs it.
+       */
+      var prepareCallId = function(context, target) {
+        const callName = context.isGroup ? groupCallName(context) : userCallName(context.currentUser, target);
+        const ready = PLAIN_LATIN_TEXT.test(callName) ? Promise.resolve() : loadTransliteration();
+        return ready.then(() => toCallId(callName));
       };
 
       /**
@@ -167,12 +206,16 @@
         var process = $.Deferred();
         if (context.isGroup) {
           // group call ID
-          process.resolve(groupCallId(context));
+          prepareCallId(context).then(callId => {
+            process.resolve(callId);
+          }).catch(err => {
+            process.reject(err);
+          });
         } else {
           // 1-1 call ID (it requires fetching target details)
           if (context && context.details) {
-            context.details().then(target => {
-              process.resolve(userCallId(context.currentUser, target));
+            context.details().then(target => prepareCallId(context, target)).then(callId => {
+              process.resolve(callId);
             }).catch(err => {
               process.reject(err);
             });
@@ -196,16 +239,18 @@
       /**
        * Starts a call in the given context, as its call button does: the missed call notification calls the caller
        * back with it. A call window already open under the call's name is reused. The promise resolves once the call
-       * is requested, and is rejected when the call's target cannot be read or the browser blocks the call window: a
-       * later failure closes the call window and is shown by the connector.
+       * is requested, and is rejected when the call's target cannot be read, when the library that its name needs
+       * cannot be loaded or when the browser blocks the call window: a later failure closes the call window and is
+       * shown by the connector.
        */
       this.startCall = function(context) {
         return Promise.resolve(context.details({members: false})).then(target => {
-          const callId = getCallId(context, target);
-          if (!webConferencing.showCallWindow("", callWindowName(callId))) {
-            throw new Error("Call window blocked: " + callId);
-          }
-          startCall(context, target);
+          return prepareCallId(context, target).then(callId => {
+            if (!webConferencing.showCallWindow("", callWindowName(callId))) {
+              throw new Error("Call window blocked: " + callId);
+            }
+            startCall(context, target);
+          });
         });
       };
 
@@ -476,9 +521,19 @@
       this.callButton = function(context, buttonType) {
         var button = $.Deferred();
         if (settings && context && context.currentUser) {
-          context.details({members: false}).then(target => {
-            if (!buttonType || buttonType === "vue") {
-              const callId = getCallId(context, target);
+          let target;
+          context.details({members: false}).then(details => {
+            target = details;
+            return prepareCallId(context, target).catch(err => {
+              log.error("Error loading the library that makes the call ID", err);
+              return null;
+            });
+          }).then(callId => {
+            if (!callId) {
+              // No button of this connector. Not a rejection, which an older Web Conferencing
+              // answers by removing the buttons of the other connectors too
+              button.resolve([]);
+            } else if (!buttonType || buttonType === "vue") {
               const callSettings = {};
               callSettings.target = target;
               callSettings.callId = callId;
@@ -487,7 +542,7 @@
               callSettings.onCallOpen = () => {
                 startCall(context, target);
               };
-              callButton.init(callSettings).then(comp => {
+              return callButton.init(callSettings).then(comp => {
                 getCallState(callId, context).then(callState => {
                   // set initial state of the bytton
                   callButton.updateCallState(callId, callState);
@@ -497,6 +552,10 @@
                 const buttonComponents = [];
                 buttonComponents.push(comp);
                 button.resolve(buttonComponents);
+              }).catch(err => {
+                // Not a rejection, as when the library can't be loaded
+                log.error("Error initializing the call button", err);
+                button.resolve([]);
               });
             } else {
               const message = "Button type not supported: " + buttonType;
